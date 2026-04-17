@@ -6,8 +6,8 @@ import (
 	"path/filepath"
 
 	"github.com/spf13/cobra"
-	"cm/internal/config"
-	"cm/internal/download"
+	"mctl/internal/config"
+	"mctl/internal/download"
 )
 
 var geoCmd = &cobra.Command{

@@ -8,9 +8,9 @@ import (
 )
 
 var rootCmd = &cobra.Command{
-	Use:   "cm",
+	Use:   "mctl",
 	Short: "Clash/Mihomo management tool",
-	Long: `cm - Clash/Mihomo management tool
+	Long: `mctl - Clash/Mihomo management tool
 
 Manage mihomo subscriptions, geodata, and systemd services.`,
 }

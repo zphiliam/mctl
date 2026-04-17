@@ -1,6 +1,6 @@
 package main
 
-import "cm/cmd"
+import "mctl/cmd"
 
 func main() {
 	cmd.Execute()

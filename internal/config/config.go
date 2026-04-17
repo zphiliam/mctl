@@ -106,7 +106,7 @@ func DefaultConfig() *Config {
 
 func ConfigPath() string {
 	home, _ := os.UserHomeDir()
-	return filepath.Join(home, ".config", "cm", "config.yaml")
+	return filepath.Join(home, ".config", "mctl", "config.yaml")
 }
 
 func Load() (*Config, error) {

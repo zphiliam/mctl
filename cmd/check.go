@@ -9,7 +9,7 @@ import (
 	"strings"
 
 	"github.com/spf13/cobra"
-	"cm/internal/config"
+	"mctl/internal/config"
 )
 
 var checkCmd = &cobra.Command{
@@ -82,7 +82,7 @@ func checkBinary(cfg *config.Config) {
 
 	if !found {
 		fmt.Println()
-		fmt.Println("  mihomo not found. Run: cm install")
+		fmt.Println("  mihomo not found. Run: mctl install")
 	}
 }
 
@@ -139,7 +139,7 @@ func checkService() {
 	servicePath := "/etc/systemd/system/mihomo.service"
 	if _, err := os.Stat(servicePath); err != nil {
 		fmt.Printf("  %s  [NOT INSTALLED]\n", servicePath)
-		fmt.Println("  Run: cm service install")
+		fmt.Println("  Run: mctl service install")
 		return
 	}
 	fmt.Printf("  %s  [installed]\n", servicePath)
@@ -160,7 +160,7 @@ func checkService() {
 func checkSubscriptions(cfg *config.Config) {
 	fmt.Printf("[Subscriptions] (%d)\n", len(cfg.Subscriptions))
 	if len(cfg.Subscriptions) == 0 {
-		fmt.Println("  None. Add with: cm sub add <name> <url>")
+		fmt.Println("  None. Add with: mctl sub add <name> <url>")
 		return
 	}
 	for _, s := range cfg.Subscriptions {

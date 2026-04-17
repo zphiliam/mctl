@@ -7,7 +7,7 @@ import (
 	"text/template"
 
 	"github.com/spf13/cobra"
-	"cm/internal/config"
+	"mctl/internal/config"
 )
 
 // User service: capabilities are granted via `setcap` on the binary, not in the

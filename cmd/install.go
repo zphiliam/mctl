@@ -14,7 +14,7 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
-	"cm/internal/config"
+	"mctl/internal/config"
 )
 
 const mihomoRepo = "MetaCubeX/mihomo"

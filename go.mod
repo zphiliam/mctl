@@ -1,4 +1,4 @@
-module cm
+module mctl
 
 go 1.26.2
 

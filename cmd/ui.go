@@ -6,7 +6,7 @@ import (
 	"net/url"
 
 	"github.com/spf13/cobra"
-	"cm/internal/config"
+	"mctl/internal/config"
 )
 
 const metacubexdBase = "https://metacubex.github.io/metacubexd/#/"
@@ -27,7 +27,7 @@ For remote access, pass the server's public IP as the argument.`,
 
 		listen := cfg.Controller.Listen
 		if listen == "" {
-			return fmt.Errorf("controller.listen is not configured, run: cm sub update")
+			return fmt.Errorf("controller.listen is not configured, run: mctl sub update")
 		}
 
 		host, port, err := net.SplitHostPort(listen)

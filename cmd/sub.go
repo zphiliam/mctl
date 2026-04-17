@@ -7,9 +7,9 @@ import (
 	"text/tabwriter"
 
 	"github.com/spf13/cobra"
-	"cm/internal/config"
-	"cm/internal/download"
-	"cm/internal/patch"
+	"mctl/internal/config"
+	"mctl/internal/download"
+	"mctl/internal/patch"
 )
 
 const activeConfigName = "config.yaml"
@@ -50,7 +50,7 @@ var subAddCmd = &cobra.Command{
 		}
 		fmt.Printf("Added subscription %q -> %s\n", name, output)
 		if len(cfg.Subscriptions) == 1 {
-			fmt.Printf("Tip: run `cm sub use %s` to make it active, or `cm sub update %s` to download it.\n", name, name)
+			fmt.Printf("Tip: run `mctl sub use %s` to make it active, or `mctl sub update %s` to download it.\n", name, name)
 		}
 		return nil
 	},
@@ -206,7 +206,7 @@ var subUseCmd = &cobra.Command{
 		// Make sure the file exists
 		dest := filepath.Join(cfg.ConfigDir, sub.Output)
 		if _, err := os.Stat(dest); os.IsNotExist(err) {
-			return fmt.Errorf("%s not downloaded yet, run: cm sub update %s", sub.Output, args[0])
+			return fmt.Errorf("%s not downloaded yet, run: mctl sub update %s", sub.Output, args[0])
 		}
 
 		activePath := filepath.Join(cfg.ConfigDir, activeConfigName)
