@@ -1,0 +1,532 @@
+package tui
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/charmbracelet/bubbles/spinner"
+	"github.com/charmbracelet/bubbles/textinput"
+	tea "github.com/charmbracelet/bubbletea"
+
+	"mctl/internal/config"
+	"mctl/internal/patch"
+)
+
+type subsState int
+
+const (
+	subsStateList    subsState = iota
+	subsStateAdd               // add-form visible
+	subsStateConfirm           // confirm delete
+)
+
+const activeConfigName = "config.yaml"
+
+type subEntry struct {
+	sub     config.Subscription
+	active  bool
+	exists  bool
+	size    int64
+	modtime time.Time
+}
+
+// Messages
+type (
+	subsSavedMsg   struct{ entries []subEntry }
+	subsUpdatedMsg struct {
+		name string
+		err  error
+	}
+)
+
+type subsModel struct {
+	cfg      *config.Config
+	entries  []subEntry
+	cursor   int
+	state    subsState
+	updating map[string]bool
+
+	// add form
+	nameInput  textinput.Model
+	urlInput   textinput.Model
+	formFocus  int // 0=name, 1=url
+	formErr    string
+
+	// confirm delete
+	confirmIdx int
+
+	flash    string
+	flashErr bool
+	spin     spinner.Model
+	w, h     int
+}
+
+func newSubsModel(cfg *config.Config) subsModel {
+	ni := textinput.New()
+	ni.Placeholder = "e.g. main"
+	ni.CharLimit = 64
+	ni.Width = 32
+
+	ui := textinput.New()
+	ui.Placeholder = "https://..."
+	ui.CharLimit = 512
+	ui.Width = 52
+
+	s := spinner.New()
+	s.Spinner = spinner.MiniDot
+	s.Style = styleYellow
+
+	return subsModel{
+		cfg:       cfg,
+		entries:   loadSubEntries(cfg),
+		updating:  make(map[string]bool),
+		nameInput: ni,
+		urlInput:  ui,
+		spin:      s,
+	}
+}
+
+func loadSubEntries(cfg *config.Config) []subEntry {
+	activeLink, _ := os.Readlink(filepath.Join(cfg.ConfigDir, activeConfigName))
+	entries := make([]subEntry, len(cfg.Subscriptions))
+	for i, sub := range cfg.Subscriptions {
+		path := filepath.Join(cfg.ConfigDir, sub.Output)
+		active := activeLink == sub.Output || activeLink == path
+		e := subEntry{sub: sub, active: active}
+		if info, err := os.Stat(path); err == nil {
+			e.exists = true
+			e.size = info.Size()
+			e.modtime = info.ModTime()
+		}
+		entries[i] = e
+	}
+	return entries
+}
+
+func (m subsModel) Init() tea.Cmd {
+	return nil
+}
+
+func (m subsModel) Update(msg tea.Msg) (pageModel, tea.Cmd) {
+	switch msg := msg.(type) {
+	case subsUpdatedMsg:
+		delete(m.updating, msg.name)
+		// Reload entries and config
+		newCfg, _ := config.Load()
+		if newCfg != nil {
+			m.cfg = newCfg
+		}
+		m.entries = loadSubEntries(m.cfg)
+		if msg.err != nil {
+			m.flash = "Update failed: " + msg.err.Error()
+			m.flashErr = true
+		} else {
+			m.flash = "✓ Updated: " + msg.name
+			m.flashErr = false
+		}
+		return m, clearFlashCmdTyped()
+
+	case subsSavedMsg:
+		m.entries = msg.entries
+		return m, nil
+
+	case clearFlashMsg:
+		m.flash = ""
+		return m, nil
+
+	case spinner.TickMsg:
+		if len(m.updating) > 0 {
+			var cmd tea.Cmd
+			m.spin, cmd = m.spin.Update(msg)
+			return m, cmd
+		}
+	}
+
+	// Key events
+	msg2, ok := msg.(tea.KeyMsg)
+	if !ok {
+		return m, nil
+	}
+
+	switch m.state {
+	case subsStateAdd:
+		return m.updateAddForm(msg2)
+	case subsStateConfirm:
+		return m.updateConfirm(msg2)
+	default:
+		return m.updateList(msg2)
+	}
+}
+
+func (m subsModel) updateList(msg tea.KeyMsg) (pageModel, tea.Cmd) {
+	switch msg.String() {
+	case "up", "k":
+		if m.cursor > 0 {
+			m.cursor--
+		}
+	case "down", "j":
+		if m.cursor < len(m.entries)-1 {
+			m.cursor++
+		}
+	case "enter":
+		if len(m.entries) > 0 {
+			return m, useSubCmd(m.cfg, m.entries[m.cursor].sub.Name)
+		}
+	case "u":
+		if len(m.entries) > 0 {
+			return m, m.startUpdate(m.entries[m.cursor].sub.Name)
+		}
+	case "U":
+		return m, m.startUpdateAll()
+	case "a":
+		m.state = subsStateAdd
+		m.formErr = ""
+		m.nameInput.SetValue("")
+		m.urlInput.SetValue("")
+		m.formFocus = 0
+		m.nameInput.Focus()
+		m.urlInput.Blur()
+		return m, textinput.Blink
+	case "d":
+		if len(m.entries) > 0 {
+			m.state = subsStateConfirm
+			m.confirmIdx = m.cursor
+		}
+	}
+	return m, nil
+}
+
+func (m subsModel) updateAddForm(msg tea.KeyMsg) (pageModel, tea.Cmd) {
+	switch msg.String() {
+	case "esc":
+		m.state = subsStateList
+		m.nameInput.Blur()
+		m.urlInput.Blur()
+		return m, nil
+	case "tab", "down":
+		m.formFocus = (m.formFocus + 1) % 2
+		if m.formFocus == 0 {
+			m.nameInput.Focus()
+			m.urlInput.Blur()
+		} else {
+			m.urlInput.Focus()
+			m.nameInput.Blur()
+		}
+		return m, textinput.Blink
+	case "shift+tab", "up":
+		m.formFocus = (m.formFocus - 1 + 2) % 2
+		if m.formFocus == 0 {
+			m.nameInput.Focus()
+			m.urlInput.Blur()
+		} else {
+			m.urlInput.Focus()
+			m.nameInput.Blur()
+		}
+		return m, textinput.Blink
+	case "enter":
+		if m.formFocus == 0 {
+			// Move to URL field
+			m.formFocus = 1
+			m.urlInput.Focus()
+			m.nameInput.Blur()
+			return m, textinput.Blink
+		}
+		// Submit form
+		name := strings.TrimSpace(m.nameInput.Value())
+		url := strings.TrimSpace(m.urlInput.Value())
+		if name == "" {
+			m.formErr = "Name is required"
+			return m, nil
+		}
+		if url == "" {
+			m.formErr = "URL is required"
+			return m, nil
+		}
+		if sub, _ := m.cfg.FindSub(name); sub != nil {
+			m.formErr = fmt.Sprintf("subscription %q already exists", name)
+			return m, nil
+		}
+		return m, saveSubCmd(m.cfg, name, url)
+	}
+
+	// Delegate to focused input
+	var cmd tea.Cmd
+	if m.formFocus == 0 {
+		m.nameInput, cmd = m.nameInput.Update(msg)
+	} else {
+		m.urlInput, cmd = m.urlInput.Update(msg)
+	}
+	return m, cmd
+}
+
+func (m subsModel) updateConfirm(msg tea.KeyMsg) (pageModel, tea.Cmd) {
+	switch msg.String() {
+	case "y", "enter":
+		name := m.entries[m.confirmIdx].sub.Name
+		m.state = subsStateList
+		return m, deleteSubCmd(m.cfg, name)
+	case "n", "esc":
+		m.state = subsStateList
+	}
+	return m, nil
+}
+
+func (m subsModel) startUpdate(name string) tea.Cmd {
+	m.updating[name] = true
+	return tea.Batch(m.spin.Tick, updateSubCmd(m.cfg, name))
+}
+
+func (m subsModel) startUpdateAll() tea.Cmd {
+	if len(m.entries) == 0 {
+		return nil
+	}
+	cmds := make([]tea.Cmd, 0, len(m.entries))
+	for _, e := range m.entries {
+		m.updating[e.sub.Name] = true
+		cmds = append(cmds, updateSubCmd(m.cfg, e.sub.Name))
+	}
+	cmds = append(cmds, m.spin.Tick)
+	return tea.Batch(cmds...)
+}
+
+func (m subsModel) View(w, h int) string {
+	m.w, m.h = w, h
+	switch m.state {
+	case subsStateAdd:
+		return m.viewAddForm(w)
+	case subsStateConfirm:
+		return m.viewConfirm(w)
+	default:
+		return m.viewList(w)
+	}
+}
+
+func (m subsModel) viewList(w int) string {
+	var sb strings.Builder
+	sb.WriteString(styleSection.Render("Subscriptions") + "\n")
+	sb.WriteString(hline(min(w, 60)) + "\n\n")
+
+	if len(m.entries) == 0 {
+		sb.WriteString(styleMuted.Render("  No subscriptions yet.") + "\n")
+		sb.WriteString(styleMuted.Render("  Press ") + kh("a", "to add one") + "\n")
+		return sb.String()
+	}
+
+	for i, e := range m.entries {
+		cursor := "  "
+		if i == m.cursor {
+			cursor = styleYellow.Render("▶ ")
+		}
+
+		// Active indicator
+		activeDot := "  "
+		if e.active {
+			activeDot = dot(true) + " "
+		}
+
+		// Name column
+		name := e.sub.Name
+		if e.active {
+			name = styleBold.Render(name)
+		} else {
+			name = styleGray.Render(name)
+		}
+
+		// Status column
+		var status string
+		if m.updating[e.sub.Name] {
+			status = styleYellow.Render(m.spin.View() + " updating...")
+		} else if !e.exists {
+			status = styleRed.Render("not downloaded")
+		} else {
+			status = styleMuted.Render(humanBytes(e.size)) +
+				"  " + styleDimStyle.Render(timeAgo(e.modtime))
+		}
+
+		line := fmt.Sprintf("%s%s%-20s  %s", cursor, activeDot, name, status)
+		if i == m.cursor {
+			line = styleRowSelected.Width(w).Render(line)
+		}
+		sb.WriteString(line + "\n")
+	}
+
+	if m.flash != "" {
+		sb.WriteString("\n")
+		if m.flashErr {
+			sb.WriteString("  " + styleFlashErr.Render(m.flash))
+		} else {
+			sb.WriteString("  " + styleFlashOK.Render(m.flash))
+		}
+		sb.WriteString("\n")
+	}
+
+	return sb.String()
+}
+
+func (m subsModel) viewAddForm(w int) string {
+	var sb strings.Builder
+	sb.WriteString(styleSection.Render("Add Subscription") + "\n")
+	sb.WriteString(hline(min(w, 60)) + "\n\n")
+
+	label0 := styleInputLabel.Render("Name")
+	if m.formFocus == 0 {
+		label0 = styleInputLabel.Foreground(cPurple).Render("Name ›")
+	}
+	sb.WriteString(fmt.Sprintf("  %s\n  %s\n\n", label0, m.nameInput.View()))
+
+	label1 := styleInputLabel.Render("URL")
+	if m.formFocus == 1 {
+		label1 = styleInputLabel.Foreground(cPurple).Render("URL  ›")
+	}
+	sb.WriteString(fmt.Sprintf("  %s\n  %s\n\n", label1, m.urlInput.View()))
+
+	if m.formErr != "" {
+		sb.WriteString("  " + styleFlashErr.Render("⚠  "+m.formErr) + "\n\n")
+	}
+
+	sb.WriteString(styleMuted.Render("  Output filename: ") +
+		styleGray.Render(strings.TrimSpace(m.nameInput.Value())+".yaml") + "\n")
+
+	return sb.String()
+}
+
+func (m subsModel) viewConfirm(w int) string {
+	if m.confirmIdx >= len(m.entries) {
+		return ""
+	}
+	name := m.entries[m.confirmIdx].sub.Name
+	var sb strings.Builder
+	sb.WriteString(styleSection.Render("Delete Subscription") + "\n")
+	sb.WriteString(hline(min(w, 60)) + "\n\n")
+	sb.WriteString(fmt.Sprintf("  Delete %q?\n\n", name))
+	sb.WriteString(fmt.Sprintf("  %s  %s  %s\n",
+		kh("y", "yes, delete"),
+		kh("n", "no, keep"),
+		kh("esc", "cancel"),
+	))
+	return sb.String()
+}
+
+func (m subsModel) Help() string {
+	switch m.state {
+	case subsStateAdd:
+		return kh("tab", "next field") + "  " + kh("enter", "save") + "  " + kh("esc", "cancel")
+	case subsStateConfirm:
+		return kh("y", "confirm") + "  " + kh("n/esc", "cancel")
+	default:
+		return kh("enter", "use") + "  " + kh("u", "update") + "  " + kh("U", "update all") +
+			"  " + kh("a", "add") + "  " + kh("d", "delete")
+	}
+}
+
+func (m subsModel) Editing() bool   { return m.state == subsStateAdd }
+func (m subsModel) HasCursor() bool { return len(m.entries) > 0 && m.state == subsStateList }
+
+// ── Tea commands ───────────────────────────────────────────────────
+
+func useSubCmd(cfg *config.Config, name string) tea.Cmd {
+	return func() tea.Msg {
+		sub, _ := cfg.FindSub(name)
+		if sub == nil {
+			return subsUpdatedMsg{name: name, err: fmt.Errorf("subscription not found")}
+		}
+		dest := filepath.Join(cfg.ConfigDir, sub.Output)
+		if _, err := os.Stat(dest); os.IsNotExist(err) {
+			return subsUpdatedMsg{name: name, err: fmt.Errorf("not downloaded yet — press u to download")}
+		}
+		activePath := filepath.Join(cfg.ConfigDir, activeConfigName)
+		_ = os.Remove(activePath)
+		if err := os.Symlink(sub.Output, activePath); err != nil {
+			return subsUpdatedMsg{name: name, err: err}
+		}
+		return subsUpdatedMsg{name: name}
+	}
+}
+
+func saveSubCmd(cfg *config.Config, name, url string) tea.Cmd {
+	return func() tea.Msg {
+		cfg.Subscriptions = append(cfg.Subscriptions, config.Subscription{
+			Name:   name,
+			URL:    url,
+			Output: name + ".yaml",
+		})
+		if err := cfg.Save(); err != nil {
+			return subsUpdatedMsg{name: name, err: err}
+		}
+		return subsSavedMsg{entries: loadSubEntries(cfg)}
+	}
+}
+
+func deleteSubCmd(cfg *config.Config, name string) tea.Cmd {
+	return func() tea.Msg {
+		_, idx := cfg.FindSub(name)
+		if idx < 0 {
+			return subsUpdatedMsg{name: name, err: fmt.Errorf("not found")}
+		}
+		cfg.Subscriptions = append(cfg.Subscriptions[:idx], cfg.Subscriptions[idx+1:]...)
+		if err := cfg.Save(); err != nil {
+			return subsUpdatedMsg{name: name, err: err}
+		}
+		return subsUpdatedMsg{name: name}
+	}
+}
+
+func updateSubCmd(cfg *config.Config, name string) tea.Cmd {
+	return func() tea.Msg {
+		sub, _ := cfg.FindSub(name)
+		if sub == nil {
+			return subsUpdatedMsg{name: name, err: fmt.Errorf("subscription not found")}
+		}
+
+		dest := filepath.Join(cfg.ConfigDir, sub.Output)
+		tmp := dest + ".download"
+
+		if err := quietDownload(sub.URL, tmp); err != nil {
+			os.Remove(tmp)
+			return subsUpdatedMsg{name: name, err: err}
+		}
+
+		// Apply patches
+		allPatches := mergePatches(cfg.Controller.AsPatches(), cfg.Patches)
+		if len(allPatches) > 0 {
+			raw, err := os.ReadFile(tmp)
+			if err != nil {
+				os.Remove(tmp)
+				return subsUpdatedMsg{name: name, err: err}
+			}
+			patched, err := patch.Apply(raw, allPatches)
+			if err != nil {
+				os.Remove(tmp)
+				return subsUpdatedMsg{name: name, err: err}
+			}
+			if err := os.WriteFile(tmp, patched, 0644); err != nil {
+				os.Remove(tmp)
+				return subsUpdatedMsg{name: name, err: err}
+			}
+		}
+
+		if err := os.Rename(tmp, dest); err != nil {
+			os.Remove(tmp)
+			return subsUpdatedMsg{name: name, err: err}
+		}
+
+		// Auto-create symlink on first download
+		activePath := filepath.Join(cfg.ConfigDir, activeConfigName)
+		if _, err := os.Lstat(activePath); os.IsNotExist(err) {
+			_ = os.Symlink(sub.Output, activePath)
+		}
+
+		return subsUpdatedMsg{name: name}
+	}
+}
+
+func clearFlashCmdTyped() tea.Cmd {
+	return func() tea.Msg {
+		time.Sleep(3 * time.Second)
+		return clearFlashMsg{}
+	}
+}
+

@@ -5,6 +5,8 @@ import (
 	"os"
 
 	"github.com/spf13/cobra"
+	"mctl/internal/config"
+	"mctl/internal/tui"
 )
 
 var rootCmd = &cobra.Command{
@@ -13,6 +15,13 @@ var rootCmd = &cobra.Command{
 	Long: `mctl - Clash/Mihomo management tool
 
 Manage mihomo subscriptions, geodata, and systemd services.`,
+	RunE: func(cmd *cobra.Command, args []string) error {
+		cfg, err := config.Load()
+		if err != nil {
+			return err
+		}
+		return tui.Run(cfg)
+	},
 }
 
 func Execute() {
