@@ -1,16 +1,18 @@
 package cmd
 
 import (
+	"bufio"
 	"fmt"
 	"os"
 	"os/exec"
-	"os/user"
+	osuser "os/user"
 	"path/filepath"
 	"strings"
 	"text/template"
 
 	"github.com/spf13/cobra"
 	"mctl/internal/config"
+	"mctl/internal/systemd"
 )
 
 type serviceData struct {
@@ -40,24 +42,26 @@ func buildServiceData(cmd *cobra.Command, cfg *config.Config) serviceData {
 	return serviceData{BinPath: binPath, ConfigDir: confDir, User: user, Group: group}
 }
 
-func isUserService(cmd *cobra.Command, cfg *config.Config) bool {
+func resolveInstallMode(cmd *cobra.Command, cfg *config.Config) systemd.Mode {
 	system, _ := cmd.Flags().GetBool("system")
 	if system {
-		return false
+		return systemd.ModeSystem
 	}
 	userSvc, _ := cmd.Flags().GetBool("user-service")
 	if userSvc {
-		return true
+		return systemd.ModeUser
 	}
-	return cfg.Service.UserService
+	if cfg.Service.UserService {
+		return systemd.ModeUser
+	}
+	return systemd.ModeSystem
 }
 
-func userServiceDir() (string, error) {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return "", err
+func configMode(cfg *config.Config) systemd.Mode {
+	if cfg.Service.UserService {
+		return systemd.ModeUser
 	}
-	return filepath.Join(home, ".config", "systemd", "user"), nil
+	return systemd.ModeSystem
 }
 
 // requireRoot returns an error if the process is not running as root.
@@ -68,31 +72,7 @@ func requireRoot() error {
 	return nil
 }
 
-// detectServiceMode returns true for user service, false for system service.
-// Priority: whichever is active → whichever file exists → config default.
-// When both files exist but only one is active, the active one wins.
-func detectServiceMode(cfg *config.Config) bool {
-	// 1. Check which instance systemctl reports as active (exit 0 = active)
-	if exec.Command("systemctl", "--user", "is-active", "mihomo").Run() == nil {
-		return true
-	}
-	if exec.Command("systemctl", "is-active", "mihomo").Run() == nil {
-		return false
-	}
-	// 2. Neither active — fall back to which service file exists
-	home, _ := os.UserHomeDir()
-	userFileExists := fileExists(filepath.Join(home, ".config", "systemd", "user", "mihomo.service"))
-	systemFileExists := fileExists("/etc/systemd/system/mihomo.service")
-	if userFileExists && !systemFileExists {
-		return true
-	}
-	if systemFileExists && !userFileExists {
-		return false
-	}
-	// 3. Both or neither exist — use config
-	return cfg.Service.UserService
-}
-
+// fileExists is shared with doctor.go (same package).
 func fileExists(path string) bool {
 	_, err := os.Stat(path)
 	return err == nil
@@ -101,7 +81,7 @@ func fileExists(path string) bool {
 // enableLinger enables systemd linger for the current user so the user service
 // persists after logout. No sudo required.
 func enableLinger() error {
-	u, err := user.Current()
+	u, err := osuser.Current()
 	if err != nil {
 		return fmt.Errorf("get current user: %w", err)
 	}
@@ -110,14 +90,6 @@ func enableLinger() error {
 		return fmt.Errorf("loginctl enable-linger: %s", strings.TrimSpace(string(out)))
 	}
 	return nil
-}
-
-// svcArgs prepends --user when in user mode.
-func svcArgs(userMode bool, args ...string) []string {
-	if userMode {
-		return append([]string{"--user"}, args...)
-	}
-	return args
 }
 
 var serviceCmd = &cobra.Command{
@@ -135,10 +107,10 @@ var serviceGenCmd = &cobra.Command{
 		}
 
 		data := buildServiceData(cmd, cfg)
-		userSvc := isUserService(cmd, cfg)
+		mode := resolveInstallMode(cmd, cfg)
 
 		tmplStr := config.SystemServiceTemplate
-		if userSvc {
+		if mode.IsUser() {
 			tmplStr = config.UserServiceTemplate
 		}
 		tmpl, err := template.New("service").Parse(tmplStr)
@@ -148,7 +120,7 @@ var serviceGenCmd = &cobra.Command{
 
 		output, _ := cmd.Flags().GetString("output")
 		if output == "" {
-			fmt.Fprintf(os.Stderr, "# mode: %s\n", serviceMode(userSvc))
+			fmt.Fprintf(os.Stderr, "# mode: %s service\n", mode)
 			return tmpl.Execute(os.Stdout, data)
 		}
 
@@ -161,7 +133,7 @@ var serviceGenCmd = &cobra.Command{
 		if err := tmpl.Execute(f, data); err != nil {
 			return err
 		}
-		fmt.Printf("Service file written to: %s  (%s)\n", output, serviceMode(userSvc))
+		fmt.Printf("Service file written to: %s  (%s service)\n", output, mode)
 		return nil
 	},
 }
@@ -176,27 +148,23 @@ var serviceInstallCmd = &cobra.Command{
 		}
 
 		data := buildServiceData(cmd, cfg)
-		userSvc := isUserService(cmd, cfg)
+		mode := resolveInstallMode(cmd, cfg)
 
-		if !userSvc {
+		if !mode.IsUser() {
 			if err := requireRoot(); err != nil {
 				return err
 			}
 		}
 
 		var dest string
-		if userSvc {
-			dir, err := userServiceDir()
-			if err != nil {
-				return err
-			}
-			dest = filepath.Join(dir, "mihomo.service")
+		if mode.IsUser() {
+			dest = systemd.UserUnitPath()
 		} else {
-			dest = "/etc/systemd/system/mihomo.service"
+			dest = systemd.SystemUnitPath
 		}
 
 		tmplStr := config.SystemServiceTemplate
-		if userSvc {
+		if mode.IsUser() {
 			tmplStr = config.UserServiceTemplate
 		}
 		tmpl, err := template.New("service").Parse(tmplStr)
@@ -220,113 +188,112 @@ var serviceInstallCmd = &cobra.Command{
 
 		fmt.Printf("Service file installed: %s\n", dest)
 
-		// daemon-reload
-		reloadArgs := svcArgs(userSvc, "daemon-reload")
-		if out, err := exec.Command("systemctl", reloadArgs...).CombinedOutput(); err != nil {
-			fmt.Printf("  ⚠  daemon-reload: %s\n", strings.TrimSpace(string(out)))
+		if err := systemd.DaemonReload(mode); err != nil {
+			fmt.Printf("  ⚠  %v\n", err)
 		} else {
 			fmt.Println("  daemon-reload OK")
 		}
 
-		// enable
-		enableArgs := svcArgs(userSvc, "enable", "mihomo")
-		if out, err := exec.Command("systemctl", enableArgs...).CombinedOutput(); err != nil {
-			fmt.Printf("  ⚠  enable: %s\n", strings.TrimSpace(string(out)))
+		if err := systemd.Run(mode, "enable"); err != nil {
+			fmt.Printf("  ⚠  enable: %v\n", err)
 		} else {
 			fmt.Println("  enabled")
 		}
 
-		if userSvc {
+		if mode.IsUser() {
 			if err := enableLinger(); err != nil {
 				fmt.Printf("  ⚠  linger: %v\n", err)
 			} else {
 				fmt.Println("  linger enabled (auto-start at boot)")
 			}
 			fmt.Println()
-			fmt.Printf("Next step — grant capabilities to the binary:\n")
-			fmt.Printf("  sudo setcap cap_net_admin,cap_net_raw,cap_net_bind_service+eip %s\n", data.BinPath)
+			if err := maybeRunSetcap(data.BinPath); err != nil {
+				fmt.Printf("  ⚠  setcap: %v\n", err)
+				fmt.Printf("  Run manually: sudo setcap cap_net_admin,cap_net_raw,cap_net_bind_service+eip %s\n", data.BinPath)
+			}
 		}
 		return nil
 	},
+}
+
+// maybeRunSetcap offers to run `sudo setcap` on the mihomo binary, which is
+// required for the user service to use raw sockets, TUN, etc. Skips silently
+// when stdin is not a TTY (e.g. piped install scripts).
+func maybeRunSetcap(binPath string) error {
+	if _, err := os.Stat(binPath); err != nil {
+		fmt.Printf("Skipping setcap: binary not found at %s\n", binPath)
+		return nil
+	}
+	if !isStdinTTY() {
+		fmt.Printf("Next step — grant capabilities to the binary:\n")
+		fmt.Printf("  sudo setcap cap_net_admin,cap_net_raw,cap_net_bind_service+eip %s\n", binPath)
+		return nil
+	}
+
+	fmt.Printf("Run `sudo setcap` on %s now? [Y/n] ", binPath)
+	reader := bufio.NewReader(os.Stdin)
+	line, _ := reader.ReadString('\n')
+	ans := strings.ToLower(strings.TrimSpace(line))
+	if ans == "n" || ans == "no" {
+		fmt.Printf("Skipped. Run when ready:\n  sudo setcap cap_net_admin,cap_net_raw,cap_net_bind_service+eip %s\n", binPath)
+		return nil
+	}
+
+	cmd := exec.Command("sudo", "setcap", "cap_net_admin,cap_net_raw,cap_net_bind_service+eip", binPath)
+	cmd.Stdin = os.Stdin
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if err := cmd.Run(); err != nil {
+		return err
+	}
+	fmt.Println("  setcap applied")
+	return nil
+}
+
+func isStdinTTY() bool {
+	info, err := os.Stdin.Stat()
+	if err != nil {
+		return false
+	}
+	return info.Mode()&os.ModeCharDevice != 0
 }
 
 // runServiceAction runs `systemctl [--user] <action> mihomo`, escalating to
 // root if the active mode is system. action is "start", "stop", "restart",
 // "reload", etc.
 func runServiceAction(cfg *config.Config, action string) error {
-	userMode := detectServiceMode(cfg)
-	if !userMode {
+	mode := systemd.DetectMode(configMode(cfg))
+	if !mode.IsUser() {
 		if err := requireRoot(); err != nil {
 			return err
 		}
 	}
-	out, err := exec.Command("systemctl", svcArgs(userMode, action, "mihomo")...).CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("%s failed: %s", action, strings.TrimSpace(string(out)))
+	return systemd.Run(mode, action)
+}
+
+func newSvcActionCmd(use, short, action, doneMsg string) *cobra.Command {
+	return &cobra.Command{
+		Use:   use,
+		Short: short,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			cfg, err := config.Load()
+			if err != nil {
+				return err
+			}
+			if err := runServiceAction(cfg, action); err != nil {
+				return err
+			}
+			fmt.Println(doneMsg)
+			return nil
+		},
 	}
-	return nil
 }
 
-// isServiceActive reports whether mihomo (in either user or system mode) is
-// currently active. Returns the mode that is active, or (false, false) if
-// neither is.
-func isServiceActive() (userMode bool, active bool) {
-	if exec.Command("systemctl", "--user", "is-active", "mihomo").Run() == nil {
-		return true, true
-	}
-	if exec.Command("systemctl", "is-active", "mihomo").Run() == nil {
-		return false, true
-	}
-	return false, false
-}
-
-var startCmd = &cobra.Command{
-	Use:   "start",
-	Short: "Start the mihomo service",
-	RunE: func(cmd *cobra.Command, args []string) error {
-		cfg, err := config.Load()
-		if err != nil {
-			return err
-		}
-		if err := runServiceAction(cfg, "start"); err != nil {
-			return err
-		}
-		fmt.Println("mihomo started")
-		return nil
-	},
-}
-
-var stopCmd = &cobra.Command{
-	Use:   "stop",
-	Short: "Stop the mihomo service",
-	RunE: func(cmd *cobra.Command, args []string) error {
-		cfg, err := config.Load()
-		if err != nil {
-			return err
-		}
-		if err := runServiceAction(cfg, "stop"); err != nil {
-			return err
-		}
-		fmt.Println("mihomo stopped")
-		return nil
-	},
-}
-
-var restartCmd = &cobra.Command{
-	Use:   "restart",
-	Short: "Restart the mihomo service",
-	RunE: func(cmd *cobra.Command, args []string) error {
-		cfg, err := config.Load()
-		if err != nil {
-			return err
-		}
-		if err := runServiceAction(cfg, "restart"); err != nil {
-			return err
-		}
-		fmt.Println("mihomo restarted")
-		return nil
-	},
-}
+var (
+	startCmd   = newSvcActionCmd("start", "Start the mihomo service", "start", "mihomo started")
+	stopCmd    = newSvcActionCmd("stop", "Stop the mihomo service", "stop", "mihomo stopped")
+	restartCmd = newSvcActionCmd("restart", "Restart the mihomo service", "restart", "mihomo restarted")
+)
 
 var statusCmd = &cobra.Command{
 	Use:   "status",
@@ -336,20 +303,13 @@ var statusCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
-		userMode := detectServiceMode(cfg)
-		mode := "system"
-		if userMode {
-			mode = "user"
-		}
+		mode := systemd.DetectMode(configMode(cfg))
 
-		activeOut, _ := exec.Command("systemctl", svcArgs(userMode, "is-active", "mihomo")...).Output()
-		enabledOut, _ := exec.Command("systemctl", svcArgs(userMode, "is-enabled", "mihomo")...).Output()
-
-		active := strings.TrimSpace(string(activeOut))
-		enabled := strings.TrimSpace(string(enabledOut))
+		active, _ := systemd.ActiveStatus(mode)
 		if active == "" {
 			active = "not installed"
 		}
+		enabled, _ := systemd.EnabledStatus(mode)
 		if enabled == "" {
 			enabled = "unknown"
 		}
@@ -360,13 +320,6 @@ var statusCmd = &cobra.Command{
 	},
 }
 
-func serviceMode(userSvc bool) string {
-	if userSvc {
-		return "user service"
-	}
-	return "system service"
-}
-
 func init() {
 	for _, c := range []*cobra.Command{serviceGenCmd, serviceInstallCmd} {
 		c.Flags().String("bin", "", "mihomo binary path (default from config)")
@@ -375,11 +328,23 @@ func init() {
 		c.Flags().String("group", "", "service Group= (system service only)")
 		c.Flags().Bool("user-service", false, "force user service mode")
 		c.Flags().Bool("system", false, "force system service mode (needs root)")
-		// alias --user-service as --user for convenience, but --user is taken by User=
-		// so expose it as a bool flag named differently
 	}
 	serviceGenCmd.Flags().StringP("output", "o", "", "write to file instead of stdout")
 
-	serviceCmd.AddCommand(serviceGenCmd, serviceInstallCmd)
+	// Lifecycle commands live under `service`; top-level shortcuts are added
+	// as separate command instances so cobra can register them in two places.
+	serviceCmd.AddCommand(
+		serviceGenCmd, serviceInstallCmd,
+		newSvcActionCmd("start", "Start the mihomo service", "start", "mihomo started"),
+		newSvcActionCmd("stop", "Stop the mihomo service", "stop", "mihomo stopped"),
+		newSvcActionCmd("restart", "Restart the mihomo service", "restart", "mihomo restarted"),
+		&cobra.Command{
+			Use:   "status",
+			Short: "Show mihomo service status",
+			RunE:  statusCmd.RunE,
+		},
+	)
+
+	// Top-level shortcuts (kept for backwards compat / muscle memory).
 	rootCmd.AddCommand(startCmd, stopCmd, restartCmd, statusCmd)
 }

@@ -86,12 +86,16 @@ func (m installModel) Update(msg tea.Msg) (pageModel, tea.Cmd) {
 		if msg.err != nil {
 			m.flash = "Install failed: " + msg.err.Error()
 			m.flashErr = true
-		} else {
-			m.flash = fmt.Sprintf("✓ Installed %s", msg.version)
-			m.flashErr = false
-			m.currentVer = msg.version
+			return m, clearFlashCmdTyped()
 		}
-		return m, clearFlashCmdTyped()
+		m.flash = fmt.Sprintf("✓ Installed %s", msg.version)
+		m.flashErr = false
+		m.currentVer = msg.version
+		return m, tea.Batch(
+			clearFlashCmdTyped(),
+			emitMsg(binaryUpdatedMsg{version: msg.version}),
+			emitMsg(svcChangedMsg{}),
+		)
 
 	case installProgressTick:
 		if m.installing {

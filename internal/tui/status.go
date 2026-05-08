@@ -12,6 +12,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 
 	"mctl/internal/config"
+	"mctl/internal/systemd"
 )
 
 type statusData struct {
@@ -51,6 +52,10 @@ func (m statusModel) Update(msg tea.Msg) (pageModel, tea.Cmd) {
 		m.data = msg.data
 		m.loading = false
 		return m, nil
+
+	case binaryUpdatedMsg, svcChangedMsg, subsChangedMsg:
+		m.loading = true
+		return m, tea.Batch(m.spin.Tick, loadStatusCmd(m.cfg))
 
 	case spinner.TickMsg:
 		if m.loading {
@@ -150,13 +155,13 @@ func loadStatusCmd(cfg *config.Config) tea.Cmd {
 		}
 
 		// Service status — try user first, then system
-		if out, err := exec.Command("systemctl", "--user", "is-active", "mihomo").Output(); err == nil {
-			d.svcStatus = strings.TrimSpace(string(out))
-			d.svcActive = d.svcStatus == "active"
+		if status, ok := systemd.ActiveStatus(systemd.ModeUser); ok {
+			d.svcStatus = status
+			d.svcActive = status == "active"
 			d.svcMode = "user"
-		} else if out2, err2 := exec.Command("systemctl", "is-active", "mihomo").Output(); err2 == nil {
-			d.svcStatus = strings.TrimSpace(string(out2))
-			d.svcActive = d.svcStatus == "active"
+		} else if status, ok := systemd.ActiveStatus(systemd.ModeSystem); ok {
+			d.svcStatus = status
+			d.svcActive = status == "active"
 			d.svcMode = "system"
 		} else {
 			d.svcStatus = "not installed"

@@ -32,7 +32,7 @@ func File(url, destPath string) error {
 	}
 
 	tmp := destPath + ".tmp"
-	f, err := os.Create(tmp)
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
 	if err != nil {
 		return fmt.Errorf("create tmp file: %w", err)
 	}

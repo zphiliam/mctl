@@ -12,6 +12,7 @@ import (
 	"mctl/internal/config"
 	"mctl/internal/download"
 	"mctl/internal/patch"
+	"mctl/internal/systemd"
 )
 
 var subCmd = &cobra.Command{
@@ -152,6 +153,7 @@ var subUpdateCmd = &cobra.Command{
 
 		allPatches := config.MergeMaps(cfg.Controller.AsPatches(), cfg.Patches)
 		activeUpdated := false
+		failed := 0
 
 		for _, s := range subs {
 			dest := filepath.Join(cfg.ConfigDir, s.Output)
@@ -161,6 +163,7 @@ var subUpdateCmd = &cobra.Command{
 			if err := download.File(s.URL, tmp); err != nil {
 				fmt.Fprintf(os.Stderr, "  error: %v\n", err)
 				os.Remove(tmp)
+				failed++
 				continue
 			}
 
@@ -169,17 +172,20 @@ var subUpdateCmd = &cobra.Command{
 				if err != nil {
 					fmt.Fprintf(os.Stderr, "  error reading download: %v\n", err)
 					os.Remove(tmp)
+					failed++
 					continue
 				}
 				patched, err := patch.Apply(raw, allPatches)
 				if err != nil {
 					fmt.Fprintf(os.Stderr, "  error applying patches: %v\n", err)
 					os.Remove(tmp)
+					failed++
 					continue
 				}
 				if err := os.WriteFile(tmp, patched, 0600); err != nil {
 					fmt.Fprintf(os.Stderr, "  error writing patched config: %v\n", err)
 					os.Remove(tmp)
+					failed++
 					continue
 				}
 				fmt.Printf("  patches applied: %v\n", patchKeys(allPatches))
@@ -188,6 +194,7 @@ var subUpdateCmd = &cobra.Command{
 			if err := os.Rename(tmp, dest); err != nil {
 				fmt.Fprintf(os.Stderr, "  error installing config: %v\n", err)
 				os.Remove(tmp)
+				failed++
 				continue
 			}
 			_ = os.Chmod(dest, 0600)
@@ -208,13 +215,16 @@ var subUpdateCmd = &cobra.Command{
 
 		noRestart, _ := cmd.Flags().GetBool("no-restart")
 		if activeUpdated && !noRestart {
-			if _, active := isServiceActive(); active {
+			if systemd.ActiveMode() != systemd.ModeUnknown {
 				if err := runServiceAction(cfg, "restart"); err != nil {
 					fmt.Fprintf(os.Stderr, "warning: auto-restart failed: %v\n", err)
 				} else {
 					fmt.Println("Restarted mihomo to apply new config")
 				}
 			}
+		}
+		if failed > 0 {
+			return fmt.Errorf("%d subscription(s) failed to update", failed)
 		}
 		return nil
 	},

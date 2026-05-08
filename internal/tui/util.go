@@ -6,31 +6,18 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
+
+	"mctl/internal/systemd"
 )
 
 // restartActiveMihomo restarts mihomo in whichever mode (user or system) is
 // currently active. Returns (restarted, err): restarted=false means no active
 // instance was found, in which case err is nil and the caller should skip.
 func restartActiveMihomo() (bool, error) {
-	if exec.Command("systemctl", "--user", "is-active", "mihomo").Run() == nil {
-		out, err := exec.Command("systemctl", "--user", "restart", "mihomo").CombinedOutput()
-		if err != nil {
-			return true, fmt.Errorf("%s", strings.TrimSpace(string(out)))
-		}
-		return true, nil
-	}
-	if exec.Command("systemctl", "is-active", "mihomo").Run() == nil {
-		out, err := exec.Command("systemctl", "restart", "mihomo").CombinedOutput()
-		if err != nil {
-			return true, fmt.Errorf("%s", strings.TrimSpace(string(out)))
-		}
-		return true, nil
-	}
-	return false, nil
+	return systemd.RestartActive()
 }
 
 type clearFlashMsg struct{}
@@ -54,7 +41,7 @@ func quietDownload(url, dest string) error {
 	}
 
 	tmp := dest + ".tmp"
-	f, err := os.Create(tmp)
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
 	if err != nil {
 		return err
 	}
@@ -95,5 +82,3 @@ func timeAgo(t time.Time) string {
 		return fmt.Sprintf("%dd ago", int(d.Hours()/24))
 	}
 }
-
-

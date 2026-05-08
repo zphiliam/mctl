@@ -133,7 +133,7 @@ func (m subsModel) Update(msg tea.Msg) (pageModel, tea.Cmd) {
 				m.pendingRestart = true
 			}
 		}
-		cmds := []tea.Cmd{clearFlashCmdTyped()}
+		cmds := []tea.Cmd{clearFlashCmdTyped(), emitMsg(subsChangedMsg{})}
 		if len(m.updating) == 0 && m.pendingRestart {
 			m.pendingRestart = false
 			cmds = append(cmds, restartActiveCmd())
@@ -151,11 +151,11 @@ func (m subsModel) Update(msg tea.Msg) (pageModel, tea.Cmd) {
 			m.flash = "✓ Restarted mihomo"
 			m.flashErr = false
 		}
-		return m, clearFlashCmdTyped()
+		return m, tea.Batch(clearFlashCmdTyped(), emitMsg(svcChangedMsg{}))
 
 	case subsSavedMsg:
 		m.entries = msg.entries
-		return m, nil
+		return m, emitMsg(subsChangedMsg{})
 
 	case clearFlashMsg:
 		m.flash = ""
@@ -289,10 +289,15 @@ func (m subsModel) updateAddForm(msg tea.KeyMsg) (pageModel, tea.Cmd) {
 func (m subsModel) updateConfirm(msg tea.KeyMsg) (pageModel, tea.Cmd) {
 	switch msg.String() {
 	case "y", "enter":
+		if m.confirmIdx >= len(m.entries) {
+			m.state = subsStateList
+			return m, nil
+		}
 		name := m.entries[m.confirmIdx].sub.Name
 		m.state = subsStateList
 		return m, deleteSubCmd(m.cfg, name)
-	case "n", "esc":
+	case "n", "esc", "q":
+		// Treat q as cancel here so it can't tear down the TUI mid-confirmation.
 		m.state = subsStateList
 	}
 	return m, nil
@@ -446,7 +451,9 @@ func (m subsModel) Help() string {
 	}
 }
 
-func (m subsModel) Editing() bool { return m.state == subsStateAdd }
+// Editing returns true whenever the page should swallow global keys (1-5,
+// q, etc.) — both while a form is open and while a confirmation modal is up.
+func (m subsModel) Editing() bool { return m.state != subsStateList }
 
 // ── Tea commands ───────────────────────────────────────────────────
 

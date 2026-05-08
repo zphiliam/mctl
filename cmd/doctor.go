@@ -15,6 +15,7 @@ import (
 	"gopkg.in/yaml.v3"
 	"mctl/internal/config"
 	"mctl/internal/format"
+	"mctl/internal/systemd"
 )
 
 type drResult struct {
@@ -79,8 +80,8 @@ var doctorCmd = &cobra.Command{
 		}
 
 		// Net capabilities only matter for user service using TUN/tproxy
-		userMode := detectServiceMode(cfg)
-		if binExists && userMode {
+		mode := systemd.DetectMode(configMode(cfg))
+		if binExists && mode.IsUser() {
 			if needsNetCaps(cfg) {
 				pr(drCheckCaps(cfg.MihomoPath))
 			} else {
@@ -127,19 +128,14 @@ var doctorCmd = &cobra.Command{
 		}
 
 		// ── Service ───────────────────────────────────────────────
-		mode := "system"
-		if userMode {
-			mode = "user"
-		}
 		fmt.Printf("\nService  (%s)\n", mode)
 
-		pr(drCheckServiceFile(userMode))
+		pr(drCheckServiceFile(mode))
 
-		if _, err := exec.LookPath("systemctl"); err != nil {
+		if !systemd.Available() {
 			pr(drFail("systemctl not in PATH — cannot query service state", ""))
 		} else {
-			activeOut, _ := exec.Command("systemctl", svcArgs(userMode, "is-active", "mihomo")...).Output()
-			activeStatus := strings.TrimSpace(string(activeOut))
+			activeStatus, _ := systemd.ActiveStatus(mode)
 			switch activeStatus {
 			case "active":
 				pr(drPass("active"))
@@ -149,8 +145,7 @@ var doctorCmd = &cobra.Command{
 				pr(drWarn("not running ("+activeStatus+")", "mctl start"))
 			}
 
-			enabledOut, enabledErr := exec.Command("systemctl", svcArgs(userMode, "is-enabled", "mihomo")...).Output()
-			enabledStatus := strings.TrimSpace(string(enabledOut))
+			enabledStatus, enabledErr := systemd.EnabledStatus(mode)
 			switch {
 			case enabledStatus == "enabled":
 				pr(drPass("enabled"))
@@ -162,11 +157,11 @@ var doctorCmd = &cobra.Command{
 				}
 			default:
 				pr(drWarn("not enabled — won't auto-start on boot",
-					"systemctl "+strings.Join(svcArgs(userMode, "enable", "mihomo"), " ")))
+					"systemctl "+strings.Join(systemd.Args(mode, "enable", "mihomo"), " ")))
 			}
 		}
 
-		if userMode {
+		if mode.IsUser() {
 			pr(drCheckLinger())
 		}
 
@@ -266,14 +261,8 @@ func drCheckActiveConfig(cfg *config.Config) drResult {
 	return drPass(fmt.Sprintf("config.yaml → %s  (valid YAML)", filepath.Base(target)))
 }
 
-func drCheckServiceFile(userMode bool) drResult {
-	var path string
-	if userMode {
-		home, _ := os.UserHomeDir()
-		path = filepath.Join(home, ".config", "systemd", "user", "mihomo.service")
-	} else {
-		path = "/etc/systemd/system/mihomo.service"
-	}
+func drCheckServiceFile(mode systemd.Mode) drResult {
+	path := systemd.UnitPath(mode)
 	if !fileExists(path) {
 		return drFail("service file not installed", "mctl service install")
 	}
