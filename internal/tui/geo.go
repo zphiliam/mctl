@@ -11,6 +11,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 
 	"mctl/internal/config"
+	"mctl/internal/format"
 )
 
 type geoEntry struct {
@@ -159,7 +160,7 @@ func (m geoModel) View(w, h int) string {
 			statusStr = styleRed.Render("missing")
 		} else {
 			statusStr = styleGreen.Render("ok") +
-				"  " + styleMuted.Render(humanBytes(e.size)) +
+				"  " + styleMuted.Render(format.Bytes(e.size)) +
 				"  " + styleDimStyle.Render(timeAgo(e.modtime))
 		}
 
@@ -192,8 +193,7 @@ func (m geoModel) Help() string {
 	return kh("enter/u", "update selected") + "  " + kh("U", "update all")
 }
 
-func (m geoModel) Editing() bool   { return false }
-func (m geoModel) HasCursor() bool { return len(m.entries) > 0 }
+func (m geoModel) Editing() bool { return false }
 
 func updateGeoCmd(cfg *config.Config, name string) tea.Cmd {
 	return func() tea.Msg {

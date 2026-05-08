@@ -29,11 +29,18 @@ var (
 			Foreground(cGray).
 			PaddingLeft(3)
 
+	// Active page, sidebar focused: full highlight with arrow
 	styleNavActive = lipgloss.NewStyle().
 			Bold(true).
 			Foreground(cWhite).
 			Background(cNavBg).
 			PaddingLeft(2)
+
+	// Active page, content focused: bold white, no background
+	styleNavCurrent = lipgloss.NewStyle().
+			Bold(true).
+			Foreground(cWhite).
+			PaddingLeft(3)
 
 	styleSection = lipgloss.NewStyle().
 			Bold(true).

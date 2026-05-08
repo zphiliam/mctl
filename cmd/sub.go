@@ -1,9 +1,11 @@
 package cmd
 
 import (
+	"bufio"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"text/tabwriter"
 
 	"github.com/spf13/cobra"
@@ -11,8 +13,6 @@ import (
 	"mctl/internal/download"
 	"mctl/internal/patch"
 )
-
-const activeConfigName = "config.yaml"
 
 var subCmd = &cobra.Command{
 	Use:   "sub",
@@ -28,6 +28,9 @@ var subAddCmd = &cobra.Command{
 		output, _ := cmd.Flags().GetString("output")
 		if output == "" {
 			output = name + ".yaml"
+		}
+		if err := config.ValidateOutput(output); err != nil {
+			return err
 		}
 
 		cfg, err := config.Load()
@@ -71,7 +74,7 @@ var subListCmd = &cobra.Command{
 		}
 
 		// Check which file config.yaml points to
-		activeLink, _ := os.Readlink(filepath.Join(cfg.ConfigDir, activeConfigName))
+		activeLink, _ := os.Readlink(filepath.Join(cfg.ConfigDir, config.ActiveConfigName))
 
 		w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
 		fmt.Fprintln(w, "NAME\tOUTPUT\tACTIVE\tURL")
@@ -92,6 +95,8 @@ var subRmCmd = &cobra.Command{
 	Args:  cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		name := args[0]
+		yes, _ := cmd.Flags().GetBool("yes")
+
 		cfg, err := config.Load()
 		if err != nil {
 			return err
@@ -100,6 +105,17 @@ var subRmCmd = &cobra.Command{
 		_, idx := cfg.FindSub(name)
 		if idx < 0 {
 			return fmt.Errorf("subscription %q not found", name)
+		}
+
+		if !yes {
+			fmt.Printf("Remove subscription %q? [y/N] ", name)
+			reader := bufio.NewReader(os.Stdin)
+			line, _ := reader.ReadString('\n')
+			ans := strings.ToLower(strings.TrimSpace(line))
+			if ans != "y" && ans != "yes" {
+				fmt.Println("Cancelled.")
+				return nil
+			}
 		}
 
 		cfg.Subscriptions = append(cfg.Subscriptions[:idx], cfg.Subscriptions[idx+1:]...)
@@ -134,7 +150,8 @@ var subUpdateCmd = &cobra.Command{
 			return nil
 		}
 
-		allPatches := mergeMaps(cfg.Controller.AsPatches(), cfg.Patches)
+		allPatches := config.MergeMaps(cfg.Controller.AsPatches(), cfg.Patches)
+		activeUpdated := false
 
 		for _, s := range subs {
 			dest := filepath.Join(cfg.ConfigDir, s.Output)
@@ -160,7 +177,7 @@ var subUpdateCmd = &cobra.Command{
 					os.Remove(tmp)
 					continue
 				}
-				if err := os.WriteFile(tmp, patched, 0644); err != nil {
+				if err := os.WriteFile(tmp, patched, 0600); err != nil {
 					fmt.Fprintf(os.Stderr, "  error writing patched config: %v\n", err)
 					os.Remove(tmp)
 					continue
@@ -173,18 +190,44 @@ var subUpdateCmd = &cobra.Command{
 				os.Remove(tmp)
 				continue
 			}
+			_ = os.Chmod(dest, 0600)
 			fmt.Printf("  OK -> %s\n", dest)
 
 			// If config.yaml doesn't exist yet, auto-link this subscription
-			activePath := filepath.Join(cfg.ConfigDir, activeConfigName)
+			activePath := filepath.Join(cfg.ConfigDir, config.ActiveConfigName)
 			if _, err := os.Lstat(activePath); os.IsNotExist(err) {
-				if err := makeActiveLink(activePath, s.Output); err == nil {
+				if err := config.SetActive(cfg.ConfigDir, s.Output); err == nil {
 					fmt.Printf("  config.yaml -> %s (auto-linked, first subscription)\n", s.Output)
+				}
+			}
+
+			if isActiveSub(cfg.ConfigDir, s.Output) {
+				activeUpdated = true
+			}
+		}
+
+		noRestart, _ := cmd.Flags().GetBool("no-restart")
+		if activeUpdated && !noRestart {
+			if _, active := isServiceActive(); active {
+				if err := runServiceAction(cfg, "restart"); err != nil {
+					fmt.Fprintf(os.Stderr, "warning: auto-restart failed: %v\n", err)
+				} else {
+					fmt.Println("Restarted mihomo to apply new config")
 				}
 			}
 		}
 		return nil
 	},
+}
+
+// isActiveSub reports whether output (a relative filename) is the target of
+// the config.yaml symlink in configDir.
+func isActiveSub(configDir, output string) bool {
+	target, err := os.Readlink(filepath.Join(configDir, config.ActiveConfigName))
+	if err != nil {
+		return false
+	}
+	return target == output || target == filepath.Join(configDir, output)
 }
 
 // subUseCmd switches the active subscription by pointing config.yaml at it.
@@ -209,22 +252,13 @@ var subUseCmd = &cobra.Command{
 			return fmt.Errorf("%s not downloaded yet, run: mctl sub update %s", sub.Output, args[0])
 		}
 
-		activePath := filepath.Join(cfg.ConfigDir, activeConfigName)
-		if err := makeActiveLink(activePath, sub.Output); err != nil {
+		if err := config.SetActive(cfg.ConfigDir, sub.Output); err != nil {
 			return err
 		}
 		fmt.Printf("Active: config.yaml -> %s\n", sub.Output)
 		fmt.Println("Reload mihomo to apply: systemctl --user reload mihomo")
 		return nil
 	},
-}
-
-// makeActiveLink creates/replaces config.yaml as a symlink pointing to target (relative filename).
-func makeActiveLink(activePath, targetName string) error {
-	// Remove existing file or symlink
-	_ = os.Remove(activePath)
-	// Create relative symlink: config.yaml -> main.yaml (both in same dir)
-	return os.Symlink(targetName, activePath)
 }
 
 func patchKeys(m map[string]interface{}) []string {
@@ -235,18 +269,9 @@ func patchKeys(m map[string]interface{}) []string {
 	return keys
 }
 
-// mergeMaps merges srcs into a new map left-to-right; later values win on conflict.
-func mergeMaps(srcs ...map[string]interface{}) map[string]interface{} {
-	out := make(map[string]interface{})
-	for _, src := range srcs {
-		for k, v := range src {
-			out[k] = v
-		}
-	}
-	return out
-}
-
 func init() {
 	subAddCmd.Flags().StringP("output", "o", "", "output filename in config dir (default: <name>.yaml)")
+	subRmCmd.Flags().BoolP("yes", "y", false, "skip confirmation prompt")
+	subUpdateCmd.Flags().Bool("no-restart", false, "don't restart mihomo even if the active subscription changes")
 	subCmd.AddCommand(subAddCmd, subListCmd, subRmCmd, subUpdateCmd, subUseCmd)
 }

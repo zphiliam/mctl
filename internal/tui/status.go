@@ -2,6 +2,7 @@ package tui
 
 import (
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -136,8 +137,7 @@ func (m statusModel) Help() string {
 	return kh("r", "refresh") + "  " + kh("2", "subscriptions") + "  " + kh("4", "service")
 }
 
-func (m statusModel) Editing() bool   { return false }
-func (m statusModel) HasCursor() bool { return false }
+func (m statusModel) Editing() bool { return false }
 
 func loadStatusCmd(cfg *config.Config) tea.Cmd {
 	return func() tea.Msg {
@@ -184,18 +184,17 @@ func loadStatusCmd(cfg *config.Config) tea.Cmd {
 			if len(parts) == 2 {
 				port = parts[1]
 			}
-			d.dashURL = fmt.Sprintf("https://metacubex.github.io/metacubexd/#/?hostname=%s&port=%s&secret=%s",
-				hostname, port, cfg.Controller.Secret)
+			q := url.Values{}
+			q.Set("hostname", hostname)
+			q.Set("port", port)
+			if cfg.Controller.Secret != "" {
+				q.Set("secret", cfg.Controller.Secret)
+			}
+			d.dashURL = "https://metacubex.github.io/metacubexd/#/?" + q.Encode()
 		}
 
 		return statusLoadedMsg{data: d}
 	}
 }
 
-func min(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
-}
 

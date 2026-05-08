@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"mctl/internal/format"
 )
 
 // File downloads url to destPath, showing a progress bar.
@@ -92,24 +94,12 @@ func (p *progressReader) print() {
 		pct := float64(p.written) / float64(p.total) * 100
 		fmt.Printf("\r  %-30s %s / %s (%.0f%%)",
 			p.label,
-			humanBytes(p.written),
-			humanBytes(p.total),
+			format.Bytes(p.written),
+			format.Bytes(p.total),
 			pct,
 		)
 	} else {
-		fmt.Printf("\r  %-30s %s", p.label, humanBytes(p.written))
+		fmt.Printf("\r  %-30s %s", p.label, format.Bytes(p.written))
 	}
 }
 
-func humanBytes(b int64) string {
-	const unit = 1024
-	if b < unit {
-		return fmt.Sprintf("%d B", b)
-	}
-	div, exp := int64(unit), 0
-	for n := b / unit; n >= unit; n /= unit {
-		div *= unit
-		exp++
-	}
-	return fmt.Sprintf("%.1f %cB", float64(b)/float64(div), "KMGTPE"[exp])
-}

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	osuser "os/user"
 	"path/filepath"
 	"strings"
 	"text/template"
@@ -186,8 +187,7 @@ func (m serviceModel) Help() string {
 		"  " + kh("e/d", "enable/disable") + "  " + kh("i", "install") + "  " + kh("r", "refresh")
 }
 
-func (m serviceModel) Editing() bool   { return false }
-func (m serviceModel) HasCursor() bool { return false }
+func (m serviceModel) Editing() bool { return false }
 
 // ── Tea commands ──────────────────────────────────────────────────
 
@@ -195,33 +195,72 @@ func loadSvcCmd(cfg *config.Config) tea.Cmd {
 	return func() tea.Msg {
 		info := svcInfo{}
 
-		// Try user service first
-		if out, err := exec.Command("systemctl", "--user", "is-active", "mihomo").Output(); err == nil {
-			info.status = strings.TrimSpace(string(out))
-			info.active = info.status == "active"
+		if _, err := exec.LookPath("systemctl"); err != nil {
+			info.status = "systemctl not available"
+			return svcLoadedMsg{info: info}
+		}
+
+		// systemctl is-active prints the unit state to stdout even when the
+		// exit code is non-zero (inactive=3, failed=3, etc). A truly missing
+		// unit prints "inactive" to stdout AND a "Unit X.service could not be
+		// found" line to stderr, so we additionally check the unit file.
+		userStatus, userOK := readSvcStatus(true)
+		sysStatus, sysOK := readSvcStatus(false)
+
+		switch {
+		case userOK:
 			info.mode = "user"
-		} else if out2, err2 := exec.Command("systemctl", "is-active", "mihomo").Output(); err2 == nil {
-			info.status = strings.TrimSpace(string(out2))
-			info.active = info.status == "active"
+			info.status = userStatus
+			info.active = userStatus == "active"
+		case sysOK:
 			info.mode = "system"
-		} else {
+			info.status = sysStatus
+			info.active = sysStatus == "active"
+		default:
 			info.status = "not installed"
 			return svcLoadedMsg{info: info}
 		}
 
-		// Check if enabled
 		var enableArgs []string
 		if info.mode == "user" {
 			enableArgs = []string{"--user", "is-enabled", "mihomo"}
 		} else {
 			enableArgs = []string{"is-enabled", "mihomo"}
 		}
-		if out, err := exec.Command("systemctl", enableArgs...).Output(); err == nil {
-			info.enabled = strings.TrimSpace(string(out)) == "enabled"
-		}
+		out, _ := exec.Command("systemctl", enableArgs...).Output()
+		info.enabled = strings.TrimSpace(string(out)) == "enabled"
 
 		return svcLoadedMsg{info: info}
 	}
+}
+
+// readSvcStatus runs `systemctl [--user] is-active mihomo` and returns the
+// reported status, plus a bool indicating that the unit file exists (so an
+// "inactive" reading can be distinguished from "no such unit").
+func readSvcStatus(userMode bool) (string, bool) {
+	if !svcUnitExists(userMode) {
+		return "", false
+	}
+	args := []string{"is-active", "mihomo"}
+	if userMode {
+		args = append([]string{"--user"}, args...)
+	}
+	out, _ := exec.Command("systemctl", args...).Output()
+	status := strings.TrimSpace(string(out))
+	if status == "" {
+		return "", false
+	}
+	return status, true
+}
+
+func svcUnitExists(userMode bool) bool {
+	if userMode {
+		home, _ := os.UserHomeDir()
+		_, err := os.Stat(filepath.Join(home, ".config", "systemd", "user", "mihomo.service"))
+		return err == nil
+	}
+	_, err := os.Stat("/etc/systemd/system/mihomo.service")
+	return err == nil
 }
 
 func runSvcCmd(cfg *config.Config, action string) tea.Cmd {
@@ -243,49 +282,6 @@ func runSvcCmd(cfg *config.Config, action string) tea.Cmd {
 	}
 }
 
-const userServiceTemplate = `[Unit]
-Description=mihomo Daemon, Another Clash Kernel.
-After=network.target NetworkManager.service systemd-networkd.service iwd.service
-
-[Service]
-Type=simple
-LimitNPROC=500
-LimitNOFILE=1000000
-Restart=always
-RestartSec=5s
-ExecStart={{.BinPath}} -d {{.ConfigDir}}
-ExecReload=/bin/kill -HUP $MAINPID
-
-[Install]
-WantedBy=default.target
-`
-
-const systemServiceTemplate = `[Unit]
-Description=mihomo Daemon, Another Clash Kernel.
-After=network.target NetworkManager.service systemd-networkd.service iwd.service
-
-[Service]
-Type=simple
-LimitNPROC=500
-LimitNOFILE=1000000
-CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_SYS_TIME CAP_SYS_PTRACE CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE
-AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_SYS_TIME CAP_SYS_PTRACE CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE
-Restart=always
-RestartSec=5s
-ExecStartPre=/bin/sleep 1s
-ExecStart={{.BinPath}} -d {{.ConfigDir}}
-ExecReload=/bin/kill -HUP $MAINPID
-{{- if .User}}
-User={{.User}}
-{{- end}}
-{{- if .Group}}
-Group={{.Group}}
-{{- end}}
-
-[Install]
-WantedBy=multi-user.target
-`
-
 func (m serviceModel) installServiceCmd() tea.Cmd {
 	return func() tea.Msg {
 		cfg := m.cfg
@@ -303,11 +299,11 @@ func (m serviceModel) installServiceCmd() tea.Cmd {
 
 		var tmplStr, destDir string
 		if cfg.Service.UserService {
-			tmplStr = userServiceTemplate
+			tmplStr = config.UserServiceTemplate
 			home, _ := os.UserHomeDir()
 			destDir = filepath.Join(home, ".config", "systemd", "user")
 		} else {
-			tmplStr = systemServiceTemplate
+			tmplStr = config.SystemServiceTemplate
 			destDir = "/etc/systemd/system"
 		}
 
@@ -340,6 +336,23 @@ func (m serviceModel) installServiceCmd() tea.Cmd {
 		}
 		if out, err := exec.Command("systemctl", reloadArgs...).CombinedOutput(); err != nil {
 			return svcCmdMsg{action: "install", err: fmt.Errorf("daemon-reload: %s", strings.TrimSpace(string(out)))}
+		}
+
+		// enable
+		var enableArgs []string
+		if cfg.Service.UserService {
+			enableArgs = []string{"--user", "enable", "mihomo"}
+		} else {
+			enableArgs = []string{"enable", "mihomo"}
+		}
+		if out, err := exec.Command("systemctl", enableArgs...).CombinedOutput(); err != nil {
+			return svcCmdMsg{action: "install", err: fmt.Errorf("enable: %s", strings.TrimSpace(string(out)))}
+		}
+
+		if cfg.Service.UserService {
+			if u, err := osuser.Current(); err == nil {
+				exec.Command("loginctl", "enable-linger", u.Username).Run()
+			}
 		}
 
 		return svcCmdMsg{action: "install service"}

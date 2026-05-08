@@ -12,6 +12,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 
 	"mctl/internal/config"
+	"mctl/internal/format"
 	"mctl/internal/patch"
 )
 
@@ -22,8 +23,6 @@ const (
 	subsStateAdd               // add-form visible
 	subsStateConfirm           // confirm delete
 )
-
-const activeConfigName = "config.yaml"
 
 type subEntry struct {
 	sub     config.Subscription
@@ -37,17 +36,23 @@ type subEntry struct {
 type (
 	subsSavedMsg   struct{ entries []subEntry }
 	subsUpdatedMsg struct {
-		name string
-		err  error
+		name          string
+		err           error
+		activeChanged bool
+	}
+	subsRestartedMsg struct {
+		triggered bool
+		err       error
 	}
 )
 
 type subsModel struct {
-	cfg      *config.Config
-	entries  []subEntry
-	cursor   int
-	state    subsState
-	updating map[string]bool
+	cfg            *config.Config
+	entries        []subEntry
+	cursor         int
+	state          subsState
+	updating       map[string]bool
+	pendingRestart bool
 
 	// add form
 	nameInput  textinput.Model
@@ -90,7 +95,7 @@ func newSubsModel(cfg *config.Config) subsModel {
 }
 
 func loadSubEntries(cfg *config.Config) []subEntry {
-	activeLink, _ := os.Readlink(filepath.Join(cfg.ConfigDir, activeConfigName))
+	activeLink, _ := os.Readlink(filepath.Join(cfg.ConfigDir, config.ActiveConfigName))
 	entries := make([]subEntry, len(cfg.Subscriptions))
 	for i, sub := range cfg.Subscriptions {
 		path := filepath.Join(cfg.ConfigDir, sub.Output)
@@ -114,17 +119,36 @@ func (m subsModel) Update(msg tea.Msg) (pageModel, tea.Cmd) {
 	switch msg := msg.(type) {
 	case subsUpdatedMsg:
 		delete(m.updating, msg.name)
-		// Reload entries and config
-		newCfg, _ := config.Load()
-		if newCfg != nil {
-			m.cfg = newCfg
-		}
 		m.entries = loadSubEntries(m.cfg)
+		if m.cursor >= len(m.entries) && m.cursor > 0 {
+			m.cursor = len(m.entries) - 1
+		}
 		if msg.err != nil {
 			m.flash = "Update failed: " + msg.err.Error()
 			m.flashErr = true
 		} else {
 			m.flash = "✓ Updated: " + msg.name
+			m.flashErr = false
+			if msg.activeChanged {
+				m.pendingRestart = true
+			}
+		}
+		cmds := []tea.Cmd{clearFlashCmdTyped()}
+		if len(m.updating) == 0 && m.pendingRestart {
+			m.pendingRestart = false
+			cmds = append(cmds, restartActiveCmd())
+		}
+		return m, tea.Batch(cmds...)
+
+	case subsRestartedMsg:
+		if !msg.triggered {
+			return m, nil
+		}
+		if msg.err != nil {
+			m.flash = "Auto-restart failed: " + msg.err.Error()
+			m.flashErr = true
+		} else {
+			m.flash = "✓ Restarted mihomo"
 			m.flashErr = false
 		}
 		return m, clearFlashCmdTyped()
@@ -342,7 +366,7 @@ func (m subsModel) viewList(w int) string {
 		} else if !e.exists {
 			status = styleRed.Render("not downloaded")
 		} else {
-			status = styleMuted.Render(humanBytes(e.size)) +
+			status = styleMuted.Render(format.Bytes(e.size)) +
 				"  " + styleDimStyle.Render(timeAgo(e.modtime))
 		}
 
@@ -422,8 +446,7 @@ func (m subsModel) Help() string {
 	}
 }
 
-func (m subsModel) Editing() bool   { return m.state == subsStateAdd }
-func (m subsModel) HasCursor() bool { return len(m.entries) > 0 && m.state == subsStateList }
+func (m subsModel) Editing() bool { return m.state == subsStateAdd }
 
 // ── Tea commands ───────────────────────────────────────────────────
 
@@ -437,9 +460,7 @@ func useSubCmd(cfg *config.Config, name string) tea.Cmd {
 		if _, err := os.Stat(dest); os.IsNotExist(err) {
 			return subsUpdatedMsg{name: name, err: fmt.Errorf("not downloaded yet — press u to download")}
 		}
-		activePath := filepath.Join(cfg.ConfigDir, activeConfigName)
-		_ = os.Remove(activePath)
-		if err := os.Symlink(sub.Output, activePath); err != nil {
+		if err := config.SetActive(cfg.ConfigDir, sub.Output); err != nil {
 			return subsUpdatedMsg{name: name, err: err}
 		}
 		return subsUpdatedMsg{name: name}
@@ -448,10 +469,14 @@ func useSubCmd(cfg *config.Config, name string) tea.Cmd {
 
 func saveSubCmd(cfg *config.Config, name, url string) tea.Cmd {
 	return func() tea.Msg {
+		output := name + ".yaml"
+		if err := config.ValidateOutput(output); err != nil {
+			return subsUpdatedMsg{name: name, err: err}
+		}
 		cfg.Subscriptions = append(cfg.Subscriptions, config.Subscription{
 			Name:   name,
 			URL:    url,
-			Output: name + ".yaml",
+			Output: output,
 		})
 		if err := cfg.Save(); err != nil {
 			return subsUpdatedMsg{name: name, err: err}
@@ -490,7 +515,7 @@ func updateSubCmd(cfg *config.Config, name string) tea.Cmd {
 		}
 
 		// Apply patches
-		allPatches := mergePatches(cfg.Controller.AsPatches(), cfg.Patches)
+		allPatches := config.MergeMaps(cfg.Controller.AsPatches(), cfg.Patches)
 		if len(allPatches) > 0 {
 			raw, err := os.ReadFile(tmp)
 			if err != nil {
@@ -502,7 +527,7 @@ func updateSubCmd(cfg *config.Config, name string) tea.Cmd {
 				os.Remove(tmp)
 				return subsUpdatedMsg{name: name, err: err}
 			}
-			if err := os.WriteFile(tmp, patched, 0644); err != nil {
+			if err := os.WriteFile(tmp, patched, 0600); err != nil {
 				os.Remove(tmp)
 				return subsUpdatedMsg{name: name, err: err}
 			}
@@ -512,14 +537,26 @@ func updateSubCmd(cfg *config.Config, name string) tea.Cmd {
 			os.Remove(tmp)
 			return subsUpdatedMsg{name: name, err: err}
 		}
+		_ = os.Chmod(dest, 0600)
 
 		// Auto-create symlink on first download
-		activePath := filepath.Join(cfg.ConfigDir, activeConfigName)
+		activePath := filepath.Join(cfg.ConfigDir, config.ActiveConfigName)
 		if _, err := os.Lstat(activePath); os.IsNotExist(err) {
-			_ = os.Symlink(sub.Output, activePath)
+			_ = config.SetActive(cfg.ConfigDir, sub.Output)
 		}
 
-		return subsUpdatedMsg{name: name}
+		activeChanged := false
+		if target, err := os.Readlink(activePath); err == nil {
+			activeChanged = target == sub.Output || target == filepath.Join(cfg.ConfigDir, sub.Output)
+		}
+		return subsUpdatedMsg{name: name, activeChanged: activeChanged}
+	}
+}
+
+func restartActiveCmd() tea.Cmd {
+	return func() tea.Msg {
+		triggered, err := restartActiveMihomo()
+		return subsRestartedMsg{triggered: triggered, err: err}
 	}
 }
 

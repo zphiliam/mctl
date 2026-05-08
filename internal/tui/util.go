@@ -6,10 +6,32 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
 )
+
+// restartActiveMihomo restarts mihomo in whichever mode (user or system) is
+// currently active. Returns (restarted, err): restarted=false means no active
+// instance was found, in which case err is nil and the caller should skip.
+func restartActiveMihomo() (bool, error) {
+	if exec.Command("systemctl", "--user", "is-active", "mihomo").Run() == nil {
+		out, err := exec.Command("systemctl", "--user", "restart", "mihomo").CombinedOutput()
+		if err != nil {
+			return true, fmt.Errorf("%s", strings.TrimSpace(string(out)))
+		}
+		return true, nil
+	}
+	if exec.Command("systemctl", "is-active", "mihomo").Run() == nil {
+		out, err := exec.Command("systemctl", "restart", "mihomo").CombinedOutput()
+		if err != nil {
+			return true, fmt.Errorf("%s", strings.TrimSpace(string(out)))
+		}
+		return true, nil
+	}
+	return false, nil
+}
 
 type clearFlashMsg struct{}
 
@@ -74,25 +96,4 @@ func timeAgo(t time.Time) string {
 	}
 }
 
-func humanBytes(b int64) string {
-	const unit = 1024
-	if b < unit {
-		return fmt.Sprintf("%d B", b)
-	}
-	div, exp := int64(unit), 0
-	for n := b / unit; n >= unit; n /= unit {
-		div *= unit
-		exp++
-	}
-	return fmt.Sprintf("%.1f %cB", float64(b)/float64(div), "KMGTPE"[exp])
-}
 
-func mergePatches(srcs ...map[string]interface{}) map[string]interface{} {
-	out := make(map[string]interface{})
-	for _, src := range srcs {
-		for k, v := range src {
-			out[k] = v
-		}
-	}
-	return out
-}

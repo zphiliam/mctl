@@ -10,6 +10,7 @@ import (
 
 	"github.com/spf13/cobra"
 	"mctl/internal/config"
+	"mctl/internal/format"
 )
 
 var checkCmd = &cobra.Command{
@@ -38,7 +39,7 @@ var checkCmd = &cobra.Command{
 
 		// 4. Check service (Linux only)
 		if runtime.GOOS == "linux" {
-			checkService()
+			checkService(cfg)
 			fmt.Println()
 		}
 
@@ -113,7 +114,7 @@ func checkConfigDir(cfg *config.Config) {
 		info, _ := e.Info()
 		size := ""
 		if info != nil && !e.IsDir() {
-			size = fmt.Sprintf("  %s", humanBytes(info.Size()))
+			size = fmt.Sprintf("  %s", format.Bytes(info.Size()))
 		}
 		fmt.Printf("  %s%s\n", e.Name(), size)
 	}
@@ -128,15 +129,25 @@ func checkGeodata(cfg *config.Config) {
 			fmt.Printf("  %-20s [MISSING]\n", f.Name)
 		} else {
 			fmt.Printf("  %-20s %s  (modified: %s)\n",
-				f.Name, humanBytes(info.Size()),
+				f.Name, format.Bytes(info.Size()),
 				info.ModTime().Format("2006-01-02 15:04"))
 		}
 	}
 }
 
-func checkService() {
+func checkService(cfg *config.Config) {
 	fmt.Println("[Service]")
-	servicePath := "/etc/systemd/system/mihomo.service"
+
+	var servicePath string
+	var svcArgs []string
+	if cfg.Service.UserService {
+		home, _ := os.UserHomeDir()
+		servicePath = filepath.Join(home, ".config", "systemd", "user", "mihomo.service")
+		svcArgs = []string{"--user"}
+	} else {
+		servicePath = "/etc/systemd/system/mihomo.service"
+	}
+
 	if _, err := os.Stat(servicePath); err != nil {
 		fmt.Printf("  %s  [NOT INSTALLED]\n", servicePath)
 		fmt.Println("  Run: mctl service install")
@@ -144,16 +155,10 @@ func checkService() {
 	}
 	fmt.Printf("  %s  [installed]\n", servicePath)
 
-	// Check systemctl status
-	out, err := exec.Command("systemctl", "is-active", "mihomo").Output()
-	status := strings.TrimSpace(string(out))
-	if err != nil {
-		fmt.Printf("  status: %s\n", status)
-	} else {
-		fmt.Printf("  status: %s\n", status)
-	}
+	out, _ := exec.Command("systemctl", append(svcArgs, "is-active", "mihomo")...).Output()
+	fmt.Printf("  status:  %s\n", strings.TrimSpace(string(out)))
 
-	out2, _ := exec.Command("systemctl", "is-enabled", "mihomo").Output()
+	out2, _ := exec.Command("systemctl", append(svcArgs, "is-enabled", "mihomo")...).Output()
 	fmt.Printf("  enabled: %s\n", strings.TrimSpace(string(out2)))
 }
 

@@ -34,24 +34,22 @@ type pageModel interface {
 	View(w, h int) string
 	Help() string
 	Editing() bool
-	// HasCursor reports whether this page uses up/down for internal cursor movement.
-	// When true, the root model won't intercept arrow keys for page navigation.
-	HasCursor() bool
 }
 
 // Model is the root Bubble Tea model.
 type Model struct {
-	cfg    *config.Config
-	page   int
-	width  int
-	height int
-	ready  bool
-	pages  [numPages]pageModel
+	cfg          *config.Config
+	page         int
+	sidebarFocus bool // true = sidebar panel active, false = content panel active
+	width        int
+	height       int
+	ready        bool
+	pages        [numPages]pageModel
 }
 
-// New creates the root TUI model.
+// New creates the root TUI model, starting with sidebar focused.
 func New(cfg *config.Config) Model {
-	m := Model{cfg: cfg}
+	m := Model{cfg: cfg, sidebarFocus: true}
 	m.pages[pageStatus] = newStatusModel(cfg)
 	m.pages[pageSubs] = newSubsModel(cfg)
 	m.pages[pageGeo] = newGeoModel(cfg)
@@ -87,40 +85,60 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.String() == "ctrl+c" {
 			return m, tea.Quit
 		}
-		// Global navigation only when no page is in edit mode
-		if !m.pages[m.page].Editing() {
+
+		editing := m.pages[m.page].Editing()
+
+		if !editing {
 			switch msg.String() {
 			case "q":
 				return m, tea.Quit
+
 			case "1", "2", "3", "4", "5":
 				idx := int(msg.String()[0] - '1')
-				if idx >= 0 && idx < numPages && idx != m.page {
+				if idx >= 0 && idx < numPages {
 					m.page = idx
+					m.sidebarFocus = false // number key jumps directly into content
 					return m, nil
 				}
-			case "tab", "right", "l":
+
+			case "tab":
 				m.page = (m.page + 1) % numPages
 				return m, nil
-			case "shift+tab", "left", "h":
+			case "shift+tab":
 				m.page = (m.page - 1 + numPages) % numPages
 				return m, nil
+
 			case "up", "k":
-				// Navigate sidebar when current page has no internal cursor
-				if !m.pages[m.page].HasCursor() {
+				if m.sidebarFocus {
 					m.page = (m.page - 1 + numPages) % numPages
 					return m, nil
 				}
 			case "down", "j":
-				if !m.pages[m.page].HasCursor() {
+				if m.sidebarFocus {
 					m.page = (m.page + 1) % numPages
+					return m, nil
+				}
+
+			case "right", "l", "enter":
+				if m.sidebarFocus {
+					m.sidebarFocus = false
+					return m, nil
+				}
+			case "left", "h":
+				if !m.sidebarFocus {
+					m.sidebarFocus = true
 					return m, nil
 				}
 			}
 		}
-		// Deliver key event only to the active page
-		newPage, cmd := m.pages[m.page].Update(msg)
-		m.pages[m.page] = newPage
-		return m, cmd
+
+		// Deliver key to content page only when content is focused or a form is open
+		if !m.sidebarFocus || editing {
+			newPage, cmd := m.pages[m.page].Update(msg)
+			m.pages[m.page] = newPage
+			return m, cmd
+		}
+		return m, nil
 	}
 
 	// Non-key messages (spinner ticks, async results) go to ALL pages
@@ -177,7 +195,13 @@ func (m Model) contentDims() (int, int) {
 
 func (m Model) renderHeader() string {
 	title := styleBold.Render("  mctl") + " " + styleMuted.Render("— Mihomo Control")
-	hints := styleMuted.Render("↑↓ or 1-5 switch  tab cycle  q quit  ")
+	var hintText string
+	if m.sidebarFocus {
+		hintText = "↑↓ switch  → enter  tab cycle  q quit  "
+	} else {
+		hintText = "← sidebar  ↑↓ navigate  tab cycle  q quit  "
+	}
+	hints := styleMuted.Render(hintText)
 	space := m.width - lipgloss.Width(title) - lipgloss.Width(hints)
 	if space < 0 {
 		space = 0
@@ -189,8 +213,15 @@ func (m Model) renderSidebar(h int) string {
 	var rows []string
 	for i, label := range navLabels {
 		if i == m.page {
-			text := fmt.Sprintf("▶ %d  %s", i+1, label)
-			rows = append(rows, styleNavActive.Width(sidebarWidth).Render(text))
+			if m.sidebarFocus {
+				// Sidebar focused: bright highlight with arrow
+				text := fmt.Sprintf("▶ %d  %s", i+1, label)
+				rows = append(rows, styleNavActive.Width(sidebarWidth).Render(text))
+			} else {
+				// Content focused: show current page without background
+				text := fmt.Sprintf("  %d  %s", i+1, label)
+				rows = append(rows, styleNavCurrent.Width(sidebarWidth).Render(text))
+			}
 		} else {
 			text := fmt.Sprintf("  %d  %s", i+1, label)
 			rows = append(rows, styleNavItem.Width(sidebarWidth).Render(text))

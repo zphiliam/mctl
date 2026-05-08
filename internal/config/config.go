@@ -72,6 +72,20 @@ type Config struct {
 
 const cdnBase = "https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release"
 
+// ActiveConfigName is the filename of the active mihomo config symlink inside ConfigDir.
+const ActiveConfigName = "config.yaml"
+
+// MergeMaps shallow-merges srcs into a new map left-to-right; later values win on conflict.
+func MergeMaps(srcs ...map[string]interface{}) map[string]interface{} {
+	out := make(map[string]interface{})
+	for _, src := range srcs {
+		for k, v := range src {
+			out[k] = v
+		}
+	}
+	return out
+}
+
 func DefaultConfig() *Config {
 	home, _ := os.UserHomeDir()
 	mihomoDir := filepath.Join(home, ".config", "mihomo")
@@ -123,6 +137,11 @@ func Load() (*Config, error) {
 	if err := yaml.Unmarshal(data, cfg); err != nil {
 		return nil, fmt.Errorf("parse config: %w", err)
 	}
+	for _, s := range cfg.Subscriptions {
+		if err := ValidateOutput(s.Output); err != nil {
+			return nil, fmt.Errorf("subscription %q: %w", s.Name, err)
+		}
+	}
 	return cfg, nil
 }
 
@@ -137,7 +156,36 @@ func (c *Config) Save() error {
 		return fmt.Errorf("marshal config: %w", err)
 	}
 
-	return os.WriteFile(path, data, 0644)
+	return os.WriteFile(path, data, 0600)
+}
+
+// ValidateOutput rejects subscription output paths that would escape ConfigDir
+// (absolute paths, or paths containing ".." segments).
+func ValidateOutput(out string) error {
+	if out == "" {
+		return fmt.Errorf("output filename is empty")
+	}
+	if !filepath.IsLocal(out) {
+		return fmt.Errorf("output %q must be a relative filename inside the config dir", out)
+	}
+	return nil
+}
+
+// SetActive atomically points configDir/ActiveConfigName at targetName by
+// creating a temp symlink and renaming it over the existing one. targetName
+// is a relative filename inside configDir.
+func SetActive(configDir, targetName string) error {
+	activePath := filepath.Join(configDir, ActiveConfigName)
+	tmp := activePath + ".new"
+	_ = os.Remove(tmp)
+	if err := os.Symlink(targetName, tmp); err != nil {
+		return fmt.Errorf("create symlink: %w", err)
+	}
+	if err := os.Rename(tmp, activePath); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("activate symlink: %w", err)
+	}
+	return nil
 }
 
 func (c *Config) FindSub(name string) (*Subscription, int) {
@@ -148,3 +196,49 @@ func (c *Config) FindSub(name string) (*Subscription, int) {
 	}
 	return nil, -1
 }
+
+// UserServiceTemplate is the systemd user service unit template.
+// Capabilities must be granted separately via setcap on the binary.
+const UserServiceTemplate = `[Unit]
+Description=mihomo Daemon, Another Clash Kernel.
+After=network.target NetworkManager.service systemd-networkd.service iwd.service
+
+[Service]
+Type=simple
+LimitNPROC=500
+LimitNOFILE=1000000
+Restart=always
+RestartSec=5s
+ExecStart={{.BinPath}} -d {{.ConfigDir}}
+ExecReload=/bin/kill -HUP $MAINPID
+
+[Install]
+WantedBy=default.target
+`
+
+// SystemServiceTemplate is the systemd system service unit template.
+const SystemServiceTemplate = `[Unit]
+Description=mihomo Daemon, Another Clash Kernel.
+After=network.target NetworkManager.service systemd-networkd.service iwd.service
+
+[Service]
+Type=simple
+LimitNPROC=500
+LimitNOFILE=1000000
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_SYS_TIME CAP_SYS_PTRACE CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_SYS_TIME CAP_SYS_PTRACE CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE
+Restart=always
+RestartSec=5s
+ExecStartPre=/bin/sleep 1s
+ExecStart={{.BinPath}} -d {{.ConfigDir}}
+ExecReload=/bin/kill -HUP $MAINPID
+{{- if .User}}
+User={{.User}}
+{{- end}}
+{{- if .Group}}
+Group={{.Group}}
+{{- end}}
+
+[Install]
+WantedBy=multi-user.target
+`
