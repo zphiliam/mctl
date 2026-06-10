@@ -12,6 +12,9 @@ import (
 var rootCmd = &cobra.Command{
 	Use:   "mctl",
 	Short: "Clash/Mihomo management tool",
+	// Execute() prints the error itself; don't let cobra also dump usage/errors.
+	SilenceUsage:  true,
+	SilenceErrors: true,
 	Long: `mctl - Clash/Mihomo management tool
 
 Run with no arguments to launch the interactive TUI.

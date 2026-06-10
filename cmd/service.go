@@ -2,12 +2,14 @@ package cmd
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	osuser "os/user"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"text/template"
 
 	"github.com/spf13/cobra"
@@ -42,7 +44,7 @@ func buildServiceData(cmd *cobra.Command, cfg *config.Config) serviceData {
 	return serviceData{BinPath: binPath, ConfigDir: confDir, User: user, Group: group}
 }
 
-func resolveInstallMode(cmd *cobra.Command, cfg *config.Config) systemd.Mode {
+func resolveInstallMode(cmd *cobra.Command, cfg *config.Config, asRoot bool) systemd.Mode {
 	system, _ := cmd.Flags().GetBool("system")
 	if system {
 		return systemd.ModeSystem
@@ -51,10 +53,44 @@ func resolveInstallMode(cmd *cobra.Command, cfg *config.Config) systemd.Mode {
 	if userSvc {
 		return systemd.ModeUser
 	}
+	// No explicit flag: root takes the system path, everyone else the user path.
+	if asRoot {
+		return systemd.ModeSystem
+	}
 	if cfg.Service.UserService {
 		return systemd.ModeUser
 	}
 	return systemd.ModeSystem
+}
+
+// errRootDeclined is returned when the user declines to proceed as root, so the
+// command aborts without running its install/config steps.
+var errRootDeclined = errors.New("re-run as a non-root user")
+
+// confirmRoot gates the deploy/config commands on the effective uid. It returns
+// asRoot, telling the caller to use the root (system-wide) install/config path.
+//   - non-root:            returns (false, nil) — proceed on the user path.
+//   - root + TTY:          asks for confirmation; aborts with errRootDeclined on "no".
+//   - root + no TTY (CI):  proceeds as root (the chosen non-interactive default).
+func confirmRoot(cmd *cobra.Command) (asRoot bool, err error) {
+	if os.Geteuid() != 0 {
+		return false, nil
+	}
+	if !isStdinTTY() {
+		fmt.Fprintln(os.Stderr, "Running as root (non-interactive) — using the system-wide install/config path.")
+		return true, nil
+	}
+	fmt.Print("Detected root. Proceed with the root path (system service + /usr/local/bin)? [y/N] ")
+	reader := bufio.NewReader(os.Stdin)
+	line, _ := reader.ReadString('\n')
+	switch strings.ToLower(strings.TrimSpace(line)) {
+	case "y", "yes":
+		return true, nil
+	}
+	fmt.Println("Aborted. Exit root and re-run as your normal user:")
+	fmt.Println("  exit")
+	fmt.Printf("  mctl %s\n", strings.Join(os.Args[1:], " "))
+	return false, errRootDeclined
 }
 
 func configMode(cfg *config.Config) systemd.Mode {
@@ -107,7 +143,9 @@ var serviceGenCmd = &cobra.Command{
 		}
 
 		data := buildServiceData(cmd, cfg)
-		mode := resolveInstallMode(cmd, cfg)
+		// gen only writes a unit file; it never installs or needs root, so it
+		// doesn't gate on root — mode follows flags/config (asRoot=false).
+		mode := resolveInstallMode(cmd, cfg, false)
 
 		tmplStr := config.SystemServiceTemplate
 		if mode.IsUser() {
@@ -142,13 +180,18 @@ var serviceInstallCmd = &cobra.Command{
 	Use:   "install",
 	Short: "Install mihomo.service to the appropriate systemd directory",
 	RunE: func(cmd *cobra.Command, args []string) error {
+		asRoot, err := confirmRoot(cmd)
+		if err != nil {
+			return err
+		}
+
 		cfg, err := config.Load()
 		if err != nil {
 			return err
 		}
 
 		data := buildServiceData(cmd, cfg)
-		mode := resolveInstallMode(cmd, cfg)
+		mode := resolveInstallMode(cmd, cfg, asRoot)
 
 		if !mode.IsUser() {
 			if err := requireRoot(); err != nil {
@@ -211,6 +254,8 @@ var serviceInstallCmd = &cobra.Command{
 				fmt.Printf("  ⚠  setcap: %v\n", err)
 				fmt.Printf("  Run manually: sudo setcap cap_net_admin,cap_net_raw,cap_net_bind_service+eip %s\n", data.BinPath)
 			}
+		} else {
+			warnSystemServiceConfigAccess(data)
 		}
 		return nil
 	},
@@ -224,6 +269,7 @@ func maybeRunSetcap(binPath string) error {
 		fmt.Printf("Skipping setcap: binary not found at %s\n", binPath)
 		return nil
 	}
+	warnSetcapTarget(binPath)
 	if !isStdinTTY() {
 		fmt.Printf("Next step — grant capabilities to the binary:\n")
 		fmt.Printf("  sudo setcap cap_net_admin,cap_net_raw,cap_net_bind_service+eip %s\n", binPath)
@@ -248,6 +294,39 @@ func maybeRunSetcap(binPath string) error {
 	}
 	fmt.Println("  setcap applied")
 	return nil
+}
+
+// warnSystemServiceConfigAccess flags the case where a system service is set to
+// run as a non-root account but reads config from a path it likely can't access:
+// subscription files are written 0600 and usually live under a user home (0700).
+func warnSystemServiceConfigAccess(data serviceData) {
+	if data.User == "" || data.User == "root" {
+		return // runs as root — can read any config
+	}
+	fmt.Println()
+	fmt.Printf("  ⚠  service runs as %q but config dir is %s\n", data.User, data.ConfigDir)
+	fmt.Printf("       subscription files are written 0600 under a user home (often 0700),\n")
+	fmt.Printf("       so %q may not be able to read them. Ensure access, e.g.:\n", data.User)
+	fmt.Printf("         sudo chown -R %s %s\n", data.User, data.ConfigDir)
+	fmt.Printf("       or set config_dir to a path %q owns.\n", data.User)
+}
+
+// warnSetcapTarget warns when the setcap target is not owned by root. Granting
+// network capabilities to a binary its owner can overwrite is a local privilege
+// escalation risk.
+func warnSetcapTarget(binPath string) {
+	info, err := os.Stat(binPath)
+	if err != nil {
+		return
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || st.Uid == 0 {
+		return
+	}
+	fmt.Printf("  ⚠  %s is not owned by root.\n", binPath)
+	fmt.Printf("       Granting it network capabilities lets its owner overwrite a\n")
+	fmt.Printf("       cap-enabled binary (local privilege escalation risk).\n")
+	fmt.Printf("       Prefer a root-owned path like /usr/local/bin/mihomo.\n")
 }
 
 func isStdinTTY() bool {

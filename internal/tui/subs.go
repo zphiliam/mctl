@@ -14,6 +14,7 @@ import (
 	"mctl/internal/config"
 	"mctl/internal/format"
 	"mctl/internal/patch"
+	"mctl/internal/systemd"
 )
 
 type subsState int
@@ -42,6 +43,7 @@ type (
 	}
 	subsRestartedMsg struct {
 		triggered bool
+		needsSudo bool // active service is system-mode and we're not root
 		err       error
 	}
 )
@@ -144,10 +146,14 @@ func (m subsModel) Update(msg tea.Msg) (pageModel, tea.Cmd) {
 		if !msg.triggered {
 			return m, nil
 		}
-		if msg.err != nil {
+		switch {
+		case msg.needsSudo:
+			m.flash = "Updated — restart system service: sudo systemctl restart mihomo"
+			m.flashErr = true
+		case msg.err != nil:
 			m.flash = "Auto-restart failed: " + msg.err.Error()
 			m.flashErr = true
-		} else {
+		default:
 			m.flash = "✓ Restarted mihomo"
 			m.flashErr = false
 		}
@@ -562,6 +568,11 @@ func updateSubCmd(cfg *config.Config, name string) tea.Cmd {
 
 func restartActiveCmd() tea.Cmd {
 	return func() tea.Msg {
+		// Restarting a system service needs root; surface an actionable hint
+		// instead of letting systemctl fail with a permission error.
+		if mode := systemd.ActiveMode(); !mode.IsUser() && mode != systemd.ModeUnknown && os.Geteuid() != 0 {
+			return subsRestartedMsg{triggered: true, needsSudo: true}
+		}
 		triggered, err := restartActiveMihomo()
 		return subsRestartedMsg{triggered: triggered, err: err}
 	}

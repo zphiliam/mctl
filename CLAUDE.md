@@ -46,11 +46,19 @@ After downloading a subscription, `Controller.AsPatches()` (injects `external-co
 **Auto-restart on `sub update`**:  
 When `sub update` rewrites the file currently pointed to by `config.yaml` and a mihomo service is active (user or system mode), it calls `systemctl restart mihomo` automatically — once per batch even if multiple subs were updated. CLI: `--no-restart` opts out; helpers live in `cmd/service.go` (`runServiceAction`, `isServiceActive`). TUI: `restartActiveMihomo` in `internal/tui/util.go`; the subs page batches via `pendingRestart` in the model so concurrent "Update all" only triggers one restart.
 
+Both `sub update` and `mctl install` (a fresh binary doesn't replace the running process) restart the active instance, and both handle the cross-privilege cases: a system service while non-root prints `sudo systemctl restart mihomo`; a user service while root (e.g. after `sudo mctl install`) prints `systemctl --user restart mihomo`, since neither can be driven from the current uid. The TUI subs restart mirrors this via the `needsSudo` field on `subsRestartedMsg`.
+
 **China proxy detection** (`internal/mihomo/release.go`):  
 `mihomo.DetectCountry` fires two geolocation HTTP requests concurrently (ip.sb, ip-api.com) using a direct transport (bypasses `HTTP_PROXY`) and returns the first valid ISO country code. `cmd/install.go` and `internal/tui/install.go` then prepend `cfg.GithubProxy` to GitHub download URLs when the result is `CN` or empty.
 
 **Service modes** (`cmd/service.go`):  
-Two systemd templates — user service (capabilities via `setcap`, installs to `~/.config/systemd/user/`) and system service (uses `AmbientCapabilities`, installs to `/etc/systemd/system/`). Mode for `service install` / `service gen` is resolved by `isUserService()`: flag `--system` > flag `--user-service` > `cfg.Service.UserService`. For runtime control (`start`/`stop`/`restart` and the doctor checks), `detectServiceMode` instead trusts whichever instance systemctl reports as currently active, falling back to file existence and then to config.
+Two systemd templates — user service (capabilities via `setcap`, installs to `~/.config/systemd/user/`) and system service (uses `AmbientCapabilities`, installs to `/etc/systemd/system/`). Install-time mode for `service install` / `service gen` is resolved by `resolveInstallMode(cmd, cfg, asRoot)`: flag `--system` > flag `--user-service` > `asRoot` (root → system) > `cfg.Service.UserService`. For runtime control (`start`/`stop`/`restart` and the doctor checks), `systemd.DetectMode` instead trusts whichever instance systemctl reports as currently active, falling back to file existence and then to config.
+
+**Root gate** (`confirmRoot` in `cmd/service.go`):  
+`install` and `service install` call `confirmRoot(cmd)` first. Non-root proceeds silently on the user path (`asRoot=false`); under root with a TTY it asks for confirmation and aborts with `errRootDeclined` (exit 1, clean message — `rootCmd` sets `SilenceUsage`/`SilenceErrors`) if declined; under root without a TTY (CI) it proceeds as root. `asRoot` then drives `resolveInstallMode` and the `install` destination: on the non-root path a default `config.DefaultMihomoPath` (`/usr/local/bin/mihomo`) is replaced with `~/.local/bin/mihomo` so install needs no sudo. Explicit `--system` / `--user-service` / `--path` still override.
+
+**Sudo ownership** (`config.reownForSudo`):  
+`config.Save` reassigns ownership of the config file/dir back to `SUDO_USER` (only for paths inside that user's home) so `sudo`-run commands don't leave root-owned config unreadable to later non-root invocations. `install` only calls `Save` when the resolved path differs from `cfg.MihomoPath`, avoiding a pointless root write on the common `sudo mctl install`.
 
 ## Notes
 

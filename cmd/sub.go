@@ -215,11 +215,19 @@ var subUpdateCmd = &cobra.Command{
 
 		noRestart, _ := cmd.Flags().GetBool("no-restart")
 		if activeUpdated && !noRestart {
-			if systemd.ActiveMode() != systemd.ModeUnknown {
-				if err := runServiceAction(cfg, "restart"); err != nil {
-					fmt.Fprintf(os.Stderr, "warning: auto-restart failed: %v\n", err)
-				} else {
-					fmt.Println("Restarted mihomo to apply new config")
+			if mode := systemd.ActiveMode(); mode != systemd.ModeUnknown {
+				switch {
+				case !mode.IsUser() && os.Getuid() != 0:
+					// Subscription files are user-owned so the update itself
+					// needs no root, but restarting a system service does.
+					fmt.Println("Config updated. The active mihomo is a system service — restart it with:")
+					fmt.Println("  sudo systemctl restart mihomo")
+				default:
+					if err := runServiceAction(cfg, "restart"); err != nil {
+						fmt.Fprintf(os.Stderr, "warning: auto-restart failed: %v\n", err)
+					} else {
+						fmt.Println("Restarted mihomo to apply new config")
+					}
 				}
 			}
 		}

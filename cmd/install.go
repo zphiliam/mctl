@@ -9,6 +9,7 @@ import (
 	"mctl/internal/config"
 	"mctl/internal/download"
 	"mctl/internal/mihomo"
+	"mctl/internal/systemd"
 )
 
 var installCmd = &cobra.Command{
@@ -17,6 +18,11 @@ var installCmd = &cobra.Command{
 	Long: `Download and install the latest (or specified) mihomo binary.
 Detects current OS/arch automatically.`,
 	RunE: func(cmd *cobra.Command, args []string) error {
+		asRoot, err := confirmRoot(cmd)
+		if err != nil {
+			return err
+		}
+
 		version, _ := cmd.Flags().GetString("version")
 		dest, _ := cmd.Flags().GetString("path")
 
@@ -26,6 +32,13 @@ Detects current OS/arch automatically.`,
 		}
 		if dest == "" {
 			dest = cfg.MihomoPath
+			// On the non-root path, the default /usr/local/bin isn't writable;
+			// fall back to a user-owned location so install needs no sudo.
+			if !asRoot && dest == config.DefaultMihomoPath {
+				home, _ := os.UserHomeDir()
+				dest = filepath.Join(home, ".local", "bin", "mihomo")
+				fmt.Printf("Non-root install path: %s\n", dest)
+			}
 		}
 
 		proxy := cfg.GithubProxy
@@ -92,8 +105,40 @@ Detects current OS/arch automatically.`,
 
 		fmt.Printf("mihomo %s installed to %s\n", release.TagName, dest)
 
-		cfg.MihomoPath = dest
-		_ = cfg.Save()
+		// Only persist config when the install path actually changed. This
+		// avoids a pointless root-owned config write on the common `sudo mctl
+		// install` path (Save reassigns ownership back to the sudo user anyway).
+		if dest != cfg.MihomoPath {
+			cfg.MihomoPath = dest
+			if err := cfg.Save(); err != nil {
+				fmt.Fprintf(os.Stderr, "warning: could not save config: %v\n", err)
+			}
+		}
+
+		// A freshly written binary doesn't replace the already-running process —
+		// the active service keeps the old one until restarted. Restart so the
+		// new version actually takes effect (unless opted out).
+		noRestart, _ := cmd.Flags().GetBool("no-restart")
+		if !noRestart {
+			if mode := systemd.ActiveMode(); mode != systemd.ModeUnknown {
+				switch {
+				case !mode.IsUser() && os.Geteuid() != 0:
+					fmt.Println("\nRestart the system service to run the new binary:")
+					fmt.Println("  sudo systemctl restart mihomo")
+				case mode.IsUser() && os.Geteuid() == 0:
+					// Running as root (e.g. via sudo) can't reach the user
+					// instance; the user must restart it as themselves.
+					fmt.Println("\nRestart your user service to run the new binary:")
+					fmt.Println("  systemctl --user restart mihomo")
+				default:
+					if err := runServiceAction(cfg, "restart"); err != nil {
+						fmt.Fprintf(os.Stderr, "warning: auto-restart failed: %v\n", err)
+					} else {
+						fmt.Println("Restarted mihomo to run the new binary")
+					}
+				}
+			}
+		}
 
 		return nil
 	},
@@ -104,4 +149,5 @@ func init() {
 	installCmd.Flags().StringP("path", "p", "", "install path (default from config)")
 	installCmd.Flags().Bool("proxy", false, "force use github_proxy even outside China")
 	installCmd.Flags().Bool("no-proxy", false, "disable github_proxy, download directly")
+	installCmd.Flags().Bool("no-restart", false, "don't restart mihomo after install")
 }

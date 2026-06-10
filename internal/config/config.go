@@ -3,7 +3,10 @@ package config
 import (
 	"fmt"
 	"os"
+	osuser "os/user"
 	"path/filepath"
+	"strconv"
+	"strings"
 
 	"gopkg.in/yaml.v3"
 )
@@ -72,6 +75,9 @@ type Config struct {
 
 const cdnBase = "https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release"
 
+// DefaultMihomoPath is the default (root-owned) install path for the binary.
+const DefaultMihomoPath = "/usr/local/bin/mihomo"
+
 // ActiveConfigName is the filename of the active mihomo config symlink inside ConfigDir.
 const ActiveConfigName = "config.yaml"
 
@@ -90,7 +96,7 @@ func DefaultConfig() *Config {
 	home, _ := os.UserHomeDir()
 	mihomoDir := filepath.Join(home, ".config", "mihomo")
 	return &Config{
-		MihomoPath: "/usr/local/bin/mihomo",
+		MihomoPath: DefaultMihomoPath,
 		ConfigDir:  mihomoDir,
 		GeoData: GeoData{
 			Dir: mihomoDir,
@@ -147,7 +153,8 @@ func Load() (*Config, error) {
 
 func (c *Config) Save() error {
 	path := ConfigPath()
-	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0755); err != nil {
 		return fmt.Errorf("create config dir: %w", err)
 	}
 
@@ -156,7 +163,44 @@ func (c *Config) Save() error {
 		return fmt.Errorf("marshal config: %w", err)
 	}
 
-	return os.WriteFile(path, data, 0600)
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		return err
+	}
+	// When invoked via sudo, hand ownership back to the real user so a later
+	// non-root `mctl` can still read/write its own config.
+	reownForSudo(dir, path)
+	return nil
+}
+
+// reownForSudo restores ownership of paths to the user that invoked sudo, so
+// that files written in their home directory don't end up root-owned and
+// unreadable to subsequent non-root invocations. No-op when not running as root
+// via sudo, or for paths outside the invoking user's home (so root's own files
+// are never touched, e.g. when HOME=/root under `sudo -i`).
+func reownForSudo(paths ...string) {
+	if os.Geteuid() != 0 {
+		return
+	}
+	name := os.Getenv("SUDO_USER")
+	if name == "" || name == "root" {
+		return
+	}
+	u, err := osuser.Lookup(name)
+	if err != nil {
+		return
+	}
+	uid, err1 := strconv.Atoi(u.Uid)
+	gid, err2 := strconv.Atoi(u.Gid)
+	if err1 != nil || err2 != nil {
+		return
+	}
+	for _, p := range paths {
+		rel, err := filepath.Rel(u.HomeDir, p)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			continue
+		}
+		_ = os.Chown(p, uid, gid)
+	}
 }
 
 // ValidateOutput rejects subscription output paths that would escape ConfigDir
